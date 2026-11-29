@@ -21,10 +21,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -103,15 +106,21 @@ type Settings struct {
 // workload, matched by the OTel service.name the process declares
 // (OTEL_SERVICE_NAME, service.name in OTEL_RESOURCE_ATTRIBUTES, or its
 // process context) or, failing that, the one OTel infers from its
-// Kubernetes pod. Each field that is set replaces the global setting. Turn
-// and Scope are about sharing a GPU between processes, so only the global
-// ones apply.
+// Kubernetes pod, by its pod's labels, or both. Each field that is set
+// replaces the global setting. Turn and Scope are about sharing a GPU
+// between processes, so only the global ones apply.
 type WorkloadSettings struct {
+	// Name, if set, matches processes of that service.name. A rule needs a
+	// Name, PodLabels, or both.
 	Name string
-	// Namespace, if set, narrows Name to processes whose service.namespace
-	// or Kubernetes namespace it is. A rule with a Namespace beats one
-	// without.
+	// Namespace, if set, narrows the rule to processes whose
+	// service.namespace or Kubernetes namespace it is. A rule with a
+	// Namespace beats one without.
 	Namespace string
+	// PodLabels, if set, narrows the rule to processes whose Kubernetes pod
+	// has every one of these labels with these values, so a workload can
+	// opt into settings from its own manifest.
+	PodLabels map[string]string
 
 	PCSampling     *bool
 	Factor         *uint32
@@ -127,12 +136,22 @@ type WorkloadSettings struct {
 	BlockingThreshold *time.Duration
 }
 
-// Label is how metrics and logs name w: "namespace/name", or "name".
+// Label is how metrics and logs name w: "namespace/name", or "name",
+// followed by its pod labels in braces, sorted by key:
+// "ml/vllm{tier=gold}", "{pc-sampling=true}".
 func (w WorkloadSettings) Label() string {
-	if w.Namespace == "" {
-		return w.Name
+	label := w.Name
+	if w.Namespace != "" {
+		label = w.Namespace + "/" + label
 	}
-	return w.Namespace + "/" + w.Name
+	if len(w.PodLabels) == 0 {
+		return label
+	}
+	pairs := make([]string, 0, len(w.PodLabels))
+	for _, k := range slices.Sorted(maps.Keys(w.PodLabels)) {
+		pairs = append(pairs, k+"="+w.PodLabels[k])
+	}
+	return label + "{" + strings.Join(pairs, ",") + "}"
 }
 
 // over returns s with w's overrides applied.
@@ -183,14 +202,17 @@ func (s Settings) Validate() error {
 	if err := s.validateGlobal(); err != nil {
 		return err
 	}
-	seen := map[[2]string]bool{}
+	seen := map[string]bool{}
 	for _, w := range s.Workloads {
-		if w.Name == "" {
-			return errors.New("workload without a name")
+		if w.Name == "" && len(w.PodLabels) == 0 {
+			return errors.New("workload without a name or pod_labels")
 		}
-		key := [2]string{w.Namespace, w.Name}
+		if _, ok := w.PodLabels[""]; ok {
+			return fmt.Errorf("workload %q: pod label without a key", w.Label())
+		}
+		key := w.Label()
 		if seen[key] {
-			return fmt.Errorf("workload %q appears twice", w.Label())
+			return fmt.Errorf("workload %q appears twice", key)
 		}
 		seen[key] = true
 		if err := w.over(s).validateGlobal(); err != nil {
@@ -253,7 +275,7 @@ func (s Settings) schedConfig() schedConfig {
 	c := schedConfig{procSettings: s.procSettings(), turn: s.Turn, scope: s.Scope}
 	for _, w := range s.Workloads {
 		c.workloads = append(c.workloads, workloadRule{
-			name: w.Name, namespace: w.Namespace, label: w.Label(),
+			name: w.Name, namespace: w.Namespace, podLabels: w.PodLabels, label: w.Label(),
 			settings: w.over(s).procSettings(),
 		})
 	}
@@ -284,16 +306,17 @@ type file struct {
 
 // workloadFile is one entry of the file's workloads.
 type workloadFile struct {
-	Name           string    `yaml:"name"`
-	Namespace      string    `yaml:"namespace,omitempty"`
-	PCSampling     *bool     `yaml:"pc_sampling,omitempty"`
-	Factor         *uint32   `yaml:"factor,omitempty"`
-	Window         *duration `yaml:"window,omitempty"`
-	Gap            *duration `yaml:"gap,omitempty"`
-	RateLimit      *uint32   `yaml:"rate_limit,omitempty"`
-	GraphRateLimit *uint32   `yaml:"graph_rate_limit,omitempty"`
-	KernelStats    *bool     `yaml:"kernel_stats,omitempty"`
-	BlockingCalls  *bool     `yaml:"blocking_calls,omitempty"`
+	Name           string            `yaml:"name,omitempty"`
+	Namespace      string            `yaml:"namespace,omitempty"`
+	PodLabels      map[string]string `yaml:"pod_labels,omitempty"`
+	PCSampling     *bool             `yaml:"pc_sampling,omitempty"`
+	Factor         *uint32           `yaml:"factor,omitempty"`
+	Window         *duration         `yaml:"window,omitempty"`
+	Gap            *duration         `yaml:"gap,omitempty"`
+	RateLimit      *uint32           `yaml:"rate_limit,omitempty"`
+	GraphRateLimit *uint32           `yaml:"graph_rate_limit,omitempty"`
+	KernelStats    *bool             `yaml:"kernel_stats,omitempty"`
+	BlockingCalls  *bool             `yaml:"blocking_calls,omitempty"`
 
 	PCHWBufferMB      *uint32   `yaml:"pc_hw_buffer_mb,omitempty"`
 	MetadataRefresh   *duration `yaml:"metadata_refresh,omitempty"`
@@ -377,10 +400,11 @@ func ParseSettings(b []byte, base Settings) (Settings, error) {
 	for _, w := range f.Workloads {
 		if w.Turn != nil || w.Scope != nil {
 			return base, fmt.Errorf("workload %q: turn and scope are about sharing a GPU, "+
-				"so they can only be set for every workload, at the top level", w.Name)
+				"so they can only be set for every workload, at the top level",
+				WorkloadSettings{Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels}.Label())
 		}
 		s.Workloads = append(s.Workloads, WorkloadSettings{
-			Name: w.Name, Namespace: w.Namespace,
+			Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels,
 			PCSampling: w.PCSampling, Factor: w.Factor,
 			Window: durationPtr(w.Window), Gap: durationPtr(w.Gap),
 			RateLimit: w.RateLimit, GraphRateLimit: w.GraphRateLimit,
@@ -404,7 +428,7 @@ func (s Settings) String() string {
 	}
 	for _, w := range s.Workloads {
 		f.Workloads = append(f.Workloads, workloadFile{
-			Name: w.Name, Namespace: w.Namespace,
+			Name: w.Name, Namespace: w.Namespace, PodLabels: w.PodLabels,
 			PCSampling: w.PCSampling, Factor: w.Factor,
 			Window: filePtr(w.Window), Gap: filePtr(w.Gap),
 			RateLimit: w.RateLimit, GraphRateLimit: w.GraphRateLimit,

@@ -27,6 +27,8 @@ type Workload struct {
 	Name string
 	// Namespace is the pod's namespace.
 	Namespace string
+	// Labels are the pod's labels, shared with the cached pod: read only.
+	Labels map[string]string
 }
 
 // WorkloadProvider is a MetadataProvider that names a process's workload from
@@ -58,7 +60,7 @@ const serviceNameAnnotation = "resource.opentelemetry.io/service.name"
 // name of the pod's Deployment, ReplicaSet, StatefulSet, DaemonSet, CronJob
 // or Job, the pod's name, and the container's name.
 func podWorkload(pod *corev1.Pod, c *corev1.Container) Workload {
-	w := Workload{Namespace: pod.Namespace}
+	w := Workload{Namespace: pod.Namespace, Labels: pod.Labels}
 	for _, v := range []string{
 		pod.Annotations[serviceNameAnnotation],
 		pod.Labels["app.kubernetes.io/instance"],

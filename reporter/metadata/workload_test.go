@@ -58,7 +58,7 @@ func TestPodWorkload(t *testing.T) {
 	} {
 		tc.meta.Namespace = "ml"
 		got := podWorkload(&corev1.Pod{ObjectMeta: tc.meta}, ctr)
-		if got.Name != tc.want || got.Namespace != "ml" {
+		if got.Name != tc.want || got.Namespace != "ml" || len(got.Labels) != len(tc.meta.Labels) {
 			t.Errorf("%s: %+v, want %q in ml", tc.name, got, tc.want)
 		}
 	}

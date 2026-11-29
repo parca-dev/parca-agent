@@ -127,15 +127,21 @@ workloads:
     blocking_calls: true
   - name: batch-train
     pc_sampling: false
+  - pod_labels:            # every label must be on the process's pod
+      example.com/pc-sampling: "true"
+    pc_sampling: true
 ```
 
 A process is named by the OTel `service.name` it declares (`OTEL_SERVICE_NAME`,
-`service.name` in `OTEL_RESOURCE_ATTRIBUTES`, or its process context) or, failing
-that, the one OTel infers from its Kubernetes pod. An entry with a `namespace`
-beats one without. Each entry can override any key but `turn` and `scope`, which
-are about sharing a GPU and so only global. A process that matches no entry
-gets the global settings, and one that is renamed later (an SDK publishing its
-process context after start) moves to its workload's settings at the next tick.
+`service.name` in `OTEL_RESOURCE_ATTRIBUTES`, or its process context) or,
+failing that, the one OTel infers from its Kubernetes pod. An entry can match by
+`name`, by `pod_labels`, or both, so a workload can opt into settings with a
+label in its own manifest. A process gets the first entry it matches, except
+that an entry with a `namespace` beats one without. Each entry can override any
+key but `turn` and `scope`, which are about sharing a GPU and so only global. A
+process that matches no entry gets the global settings, and one that is renamed
+later (an SDK publishing its process context after start) moves to its
+workload's settings at the next tick.
 
 ### Metrics
 

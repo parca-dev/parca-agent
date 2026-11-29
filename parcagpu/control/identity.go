@@ -30,6 +30,16 @@ type Identity struct {
 	ServiceNamespace string
 	// K8sNamespace is its pod's namespace.
 	K8sNamespace string
+	// PodLabels are its pod's labels. Shared with pod discovery: read only.
+	PodLabels map[string]string
+}
+
+// Pod is what pod discovery knows of a process's Kubernetes pod.
+type Pod struct {
+	// Name is the service.name OTel infers for the pod's container.
+	Name      string
+	Namespace string
+	Labels    map[string]string
 }
 
 // Namers look up what names a process. Either may be nil.
@@ -39,9 +49,10 @@ type Namers struct {
 	// OTEL_RESOURCE_ATTRIBUTES or its process context. ok is false if the
 	// profiler hasn't seen pid yet.
 	Resource func(pid int) (res attribute.Set, ok bool)
-	// Workload returns the service.name OTel infers for pid's Kubernetes
-	// pod, and the pod's namespace, from what pod discovery has cached.
-	Workload func(pid int) (name, namespace string, ok bool)
+	// Workload returns pid's Kubernetes pod: the service.name OTel infers
+	// for it, its namespace and its labels, from what pod discovery has
+	// cached.
+	Workload func(pid int) (pod Pod, ok bool)
 }
 
 // podRetry paces Kubernetes lookups for a process its resource doesn't name:
@@ -122,9 +133,9 @@ func (ps *procs) active(pid int, res attribute.Set) {
 	p.lastActive = now
 	n := ps.namers
 	newRes := res.Len() > 0 && (!p.resSeen || res.Equivalent() != p.resKey)
-	// Not named by its resource, and discovery hadn't seen its pod: it may
-	// have by now.
-	retryPod := !newRes && !p.named && p.id.K8sNamespace == "" && n.Workload != nil &&
+	// Discovery hadn't seen its pod: it may have by now. A process its
+	// resource names still needs the pod's namespace and labels.
+	retryPod := !newRes && p.id.K8sNamespace == "" && n.Workload != nil &&
 		now.Sub(p.podLookup) >= podRetry
 	if newRes {
 		p.resSeen, p.resKey = true, res.Equivalent()
@@ -143,13 +154,16 @@ func (ps *procs) active(pid int, res attribute.Set) {
 		}
 		ps.mu.Unlock()
 	case retryPod:
-		name, ns, ok := n.Workload(pid)
+		pod, ok := n.Workload(pid)
 		if !ok {
 			return
 		}
 		ps.mu.Lock()
-		if p := ps.m[pid]; p != nil && !p.named {
-			p.id.Name, p.id.K8sNamespace = name, ns
+		if p := ps.m[pid]; p != nil {
+			if !p.named {
+				p.id.Name = pod.Name
+			}
+			p.id.K8sNamespace, p.id.PodLabels = pod.Namespace, pod.Labels
 		}
 		ps.mu.Unlock()
 	}
@@ -198,10 +212,10 @@ func identify(n Namers, pid int, res attribute.Set) (id Identity, named bool) {
 		id.ServiceNamespace = v.AsString()
 	}
 	if n.Workload != nil {
-		if name, ns, ok := n.Workload(pid); ok {
-			id.K8sNamespace = ns
+		if pod, ok := n.Workload(pid); ok {
+			id.K8sNamespace, id.PodLabels = pod.Namespace, pod.Labels
 			if id.Name == "" {
-				id.Name = name
+				id.Name = pod.Name
 			}
 		}
 	}
