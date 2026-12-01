@@ -108,12 +108,12 @@ func TestExecutableBuildIDAcrossExports(t *testing.T) {
 				var checks []*debuginfopb.ShouldInitiateUploadRequest
 				var uploads []*debuginfopb.InitiateUploadRequest
 				u, _ := startSymbolUploader(t, &symbolUploadClient{
-					should: func(req *debuginfopb.ShouldInitiateUploadRequest) *debuginfopb.ShouldInitiateUploadResponse {
+					should: func(req *debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error) {
 						checks = append(checks, req)
 						if len(checks) == 1 {
-							return &debuginfopb.ShouldInitiateUploadResponse{RetryRequired: true}
+							return &debuginfopb.ShouldInitiateUploadResponse{RetryRequired: true}, nil
 						}
-						return &debuginfopb.ShouldInitiateUploadResponse{ShouldInitiateUpload: true}
+						return &debuginfopb.ShouldInitiateUploadResponse{ShouldInitiateUpload: true}, nil
 					},
 					initiate: func(req *debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error) {
 						uploads = append(uploads, req)
