@@ -21,6 +21,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pprofile"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/otel/attribute"
@@ -107,6 +108,21 @@ var (
 	}
 )
 
+// parcagpuSampleTypes are the profiles parcagpu produces. They, and no other
+// profile of the process, carry the parcagpu version.
+var parcagpuSampleTypes = map[string]bool{
+	gpuKernelSampleType.Type:    true,
+	gpuMergedSampleType.Type:    true,
+	cudaBlockingSampleType.Type: true,
+	"gpu_pcsample":              true,
+}
+
+// parcagpuVersion returns the version of the parcagpu library pid has
+// attached, or "".
+func parcagpuVersion(pid int64) string {
+	return gpu.ParcagpuVersion(libpf.PID(pid))
+}
+
 func gpuPCSampleType(nsPerSample int64) sampleType {
 	return sampleType{
 		Type: "gpu_pcsample", Unit: "count",
@@ -179,6 +195,9 @@ type pprofileBuilder struct {
 	inKubernetes   bool
 	sampleCount    int
 	externalLabels map[string]string
+	// parcagpuVersion returns the parcagpu version a process runs, for its
+	// GPU profiles; a test seam over gpu.ParcagpuVersion.
+	parcagpuVersion func(pid int64) string
 
 	// minTimestamp and maxTimestamp bound the sample timestamps actually in
 	// the batch. The flush window the caller passes to Build is when the
@@ -242,7 +261,10 @@ type linkKey struct {
 }
 
 func newPprofileBuilder(executables *lru.SyncedLRU[libpf.FileID, metadata.ExecInfo], nodeName string, inKubernetes bool, externalLabels map[string]string) *pprofileBuilder {
-	b := &pprofileBuilder{executables: executables, nodeName: nodeName, inKubernetes: inKubernetes, externalLabels: externalLabels}
+	b := &pprofileBuilder{
+		executables: executables, nodeName: nodeName, inKubernetes: inKubernetes, externalLabels: externalLabels,
+		parcagpuVersion: parcagpuVersion,
+	}
 	b.reset()
 	return b
 }
@@ -520,6 +542,11 @@ func (b *pprofileBuilder) profileFor(rp *resourceProfileSet, st sampleType, s sa
 
 	if s.Snapshot {
 		p.SetTime(pcommon.Timestamp(s.Timestamp))
+	}
+	// A profile-level attribute, not a resource one: the process's CPU and
+	// off-CPU profiles share its resource and are not parcagpu's.
+	if parcagpuSampleTypes[st.Type] {
+		b.appendAttr(p.AttributeIndices(), processlabels.AttrParcagpuVersion, b.parcagpuVersion(rp.resource.PID))
 	}
 
 	rp.byType[key] = p

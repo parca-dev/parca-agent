@@ -23,7 +23,10 @@ func testExecutables(t *testing.T) *lru.SyncedLRU[libpf.FileID, metadata.ExecInf
 
 func testBuilder(t *testing.T) *pprofileBuilder {
 	t.Helper()
-	return newPprofileBuilder(testExecutables(t), "test-node", false, nil)
+	b := newPprofileBuilder(testExecutables(t), "test-node", false, nil)
+	// Never read the host's /proc: PID 1000 is whatever runs there.
+	b.parcagpuVersion = func(int64) string { return "" }
+	return b
 }
 
 // resolveAttrs turns a record's attribute indices into a plain map, which is

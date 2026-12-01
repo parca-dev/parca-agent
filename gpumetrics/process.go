@@ -21,6 +21,7 @@ import (
 	"strconv"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
@@ -54,6 +55,9 @@ type processResourcer struct {
 	inKubernetes   bool
 	procRoot       string
 	externalLabels map[string]string
+	// parcagpuVersion returns the parcagpu version a process runs; a test
+	// seam over gpu.ParcagpuVersion.
+	parcagpuVersion func(pid libpf.PID) string
 }
 
 // NewProcessResourcer returns a ProcessResourcer backed by resolver. resource
@@ -62,13 +66,14 @@ func NewProcessResourcer(ctx context.Context, resolver *processlabels.Resolver, 
 	nodeName string, inKubernetes bool, externalLabels map[string]string,
 ) ProcessResourcer {
 	return &processResourcer{
-		ctx:            ctx,
-		resolver:       resolver,
-		resource:       resource,
-		nodeName:       nodeName,
-		inKubernetes:   inKubernetes,
-		procRoot:       "/proc",
-		externalLabels: externalLabels,
+		ctx:             ctx,
+		resolver:        resolver,
+		resource:        resource,
+		nodeName:        nodeName,
+		inKubernetes:    inKubernetes,
+		procRoot:        "/proc",
+		externalLabels:  externalLabels,
+		parcagpuVersion: gpu.ParcagpuVersion,
 	}
 }
 
@@ -93,6 +98,12 @@ func (r *processResourcer) PutResource(pid uint32, attrs pcommon.Map) bool {
 		ExecutablePath: exe,
 		ResourceAttrs:  resourceAttrs,
 	}, r.nodeName, r.inKubernetes)
+	// The parcagpu build the process runs, when its library carries a build
+	// note (parcagpu v0.4.2-2 and later). Only telemetry parcagpu or NVML
+	// produces uses this resource; profiles tag only their GPU profiles.
+	if v := r.parcagpuVersion(libpf.PID(pid)); v != "" {
+		attrs.PutStr(processlabels.AttrParcagpuVersion, v)
+	}
 	processlabels.PutExternalAttributes(attrs, r.externalLabels)
 	return true
 }
