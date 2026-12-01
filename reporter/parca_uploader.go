@@ -52,6 +52,10 @@ type ParcaSymbolUploader struct {
 	workerNum         int
 
 	uploadRequestBytes prometheus.Counter
+	uploadErrors       *prometheus.CounterVec
+
+	authMu       sync.Mutex
+	authDisabled bool
 }
 
 func NewParcaSymbolUploader(
@@ -62,6 +66,7 @@ func NewParcaSymbolUploader(
 	workerNum int,
 	cacheDir string,
 	uploadRequestBytes prometheus.Counter,
+	uploadErrors *prometheus.CounterVec,
 ) (*ParcaSymbolUploader, error) {
 	retryCache, err := lru.NewSynced[libpf.FileID, struct{}](cacheSize, libpf.FileID.Hash32)
 	if err != nil {
@@ -101,6 +106,7 @@ func NewParcaSymbolUploader(
 		inProgressTracker:  newInProgressTracker(0.2, int(cacheSize)),
 		workerNum:          workerNum,
 		uploadRequestBytes: uploadRequestBytes,
+		uploadErrors:       uploadErrors,
 	}, nil
 }
 
@@ -200,13 +206,24 @@ func (u *ParcaSymbolUploader) Run(ctx context.Context) error {
 				case <-ctx.Done():
 					return nil
 				case req := <-u.queue:
+					if u.isAuthDisabled() {
+						u.inProgressTracker.Remove(req.fileID)
+						continue
+					}
 					err := u.attemptUpload(ctx, req.fileID, req.fileName, req.buildID, req.buildIDType, req.open)
+					if u.disableOnAuthError(err) {
+						u.inProgressTracker.Remove(req.fileID)
+						continue
+					}
 					if errors.Is(err, errUploadRetryRequired) && ctx.Err() == nil {
 						delayed.AddAfter(&req, uploadRetryDelay)
 					} else {
 						u.inProgressTracker.Remove(req.fileID)
 					}
 					if err != nil && err != errUploadRetryRequired {
+						if ctx.Err() == nil {
+							u.incUploadError(uploadErrorCode(err))
+						}
 						log.Warnf("Failed to upload with fileName '%s' and buildID '%s': %v", req.fileName, req.buildID, err)
 					}
 				}
@@ -217,9 +234,72 @@ func (u *ParcaSymbolUploader) Run(ctx context.Context) error {
 	return g.Wait()
 }
 
-// Upload enqueues a file unless it is already tracked or marked not to be retried.
+type grpcStatusError interface {
+	GRPCStatus() *status.Status
+}
+
+func authErrorStatus(err error) (*status.Status, bool) {
+	var se grpcStatusError
+	if !errors.As(err, &se) {
+		return nil, false
+	}
+	st := se.GRPCStatus()
+	if st == nil {
+		return nil, false
+	}
+	if st.Code() == codes.Unauthenticated || st.Code() == codes.PermissionDenied {
+		return st, true
+	}
+	return nil, false
+}
+
+func uploadErrorCode(err error) string {
+	var se grpcStatusError
+	if errors.As(err, &se) {
+		if st := se.GRPCStatus(); st != nil {
+			return st.Code().String()
+		}
+	}
+	return codes.Unknown.String()
+}
+
+func (u *ParcaSymbolUploader) incUploadError(code string) {
+	if u.uploadErrors != nil {
+		u.uploadErrors.WithLabelValues(code).Inc()
+	}
+}
+
+func (u *ParcaSymbolUploader) isAuthDisabled() bool {
+	u.authMu.Lock()
+	defer u.authMu.Unlock()
+	return u.authDisabled
+}
+
+func (u *ParcaSymbolUploader) disableOnAuthError(err error) bool {
+	st, ok := authErrorStatus(err)
+	if !ok {
+		return false
+	}
+	u.authMu.Lock()
+	first := !u.authDisabled
+	u.authDisabled = true
+	u.authMu.Unlock()
+	if first {
+		u.incUploadError(st.Code().String())
+		log.Errorf(
+			"debuginfo upload: server rejected credentials: %s; fix the token and restart, or pass --debuginfo-upload-disable",
+			st.Message(),
+		)
+	}
+	return true
+}
+
+// Upload enqueues a file unless it is already tracked, disabled, or marked not to be retried.
 func (u *ParcaSymbolUploader) Upload(ctx context.Context, fileID libpf.FileID, fileName, gnuBuildID, goBuildID string,
 	open func() (pfelf.ReadAtCloser, error)) {
+	if u.isAuthDisabled() {
+		return
+	}
 	buildID, buildIDType := executableBuildID(fileID, gnuBuildID, goBuildID)
 	_, ok := u.retry.Get(fileID)
 	if ok {
@@ -413,6 +493,9 @@ func (u *ParcaSymbolUploader) upload(ctx context.Context, req *debuginfopb.Initi
 					// These bytes were refused permanently, not necessarily stored.
 					return nil
 				}
+				if _, ok := authErrorStatus(err); ok {
+					return err
+				}
 				// FailedPrecondition can mean an upload is still in progress,
 				// not that the artifact is available. Keep the failure retryable.
 				lastErr = err
@@ -456,6 +539,9 @@ func (u *ParcaSymbolUploader) upload(ctx context.Context, req *debuginfopb.Initi
 					err = fmt.Errorf("unsupported upload strategy: %v", instructions.UploadStrategy)
 				}
 				if err != nil {
+					if _, ok := authErrorStatus(err); ok {
+						return err
+					}
 					failures = append(failures, err)
 					remaining = append(remaining, target)
 					continue
@@ -470,6 +556,9 @@ func (u *ParcaSymbolUploader) upload(ctx context.Context, req *debuginfopb.Initi
 				Type:     instructions.Type,
 			})
 			if err != nil {
+				if _, ok := authErrorStatus(err); ok {
+					return err
+				}
 				failures = append(failures, err)
 				remaining = append(remaining, target)
 			}

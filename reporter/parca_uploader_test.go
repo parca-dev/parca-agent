@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -15,6 +18,7 @@ import (
 
 	debuginfogrpc "buf.build/gen/go/parca-dev/parca/grpc/go/parca/debuginfo/v1alpha1/debuginfov1alpha1grpc"
 	debuginfopb "buf.build/gen/go/parca-dev/parca/protocolbuffers/go/parca/debuginfo/v1alpha1"
+	"github.com/parca-dev/parca-agent/internal/log"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -80,7 +84,7 @@ func TestMapShrink(t *testing.T) {
 
 type symbolUploadClient struct {
 	debuginfogrpc.DebuginfoServiceClient
-	should   func(*debuginfopb.ShouldInitiateUploadRequest) *debuginfopb.ShouldInitiateUploadResponse
+	should   func(*debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error)
 	initiate func(*debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error)
 	finish   func(*debuginfopb.MarkUploadFinishedRequest) error
 	transfer func(*debuginfopb.UploadInfo, []byte)
@@ -88,7 +92,7 @@ type symbolUploadClient struct {
 
 func (c *symbolUploadClient) ShouldInitiateUpload(_ context.Context, req *debuginfopb.ShouldInitiateUploadRequest, _ ...grpc.CallOption) (*debuginfopb.ShouldInitiateUploadResponse, error) {
 	if c.should != nil {
-		return c.should(req), nil
+		return c.should(req)
 	}
 	return &debuginfopb.ShouldInitiateUploadResponse{ShouldInitiateUpload: true}, nil
 }
@@ -144,7 +148,7 @@ func startSymbolUploader(t *testing.T, client *symbolUploadClient, transport sym
 	dir := t.TempDir()
 	fileName := filepath.Join(dir, "artifact")
 	require.NoError(t, os.WriteFile(fileName, []byte(symbolUploadContent), 0o600))
-	u, err := NewParcaSymbolUploader(client, 16, false, 4, 1, dir, prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}))
+	u, err := NewParcaSymbolUploader(client, 16, false, 4, 1, dir, prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}), nil)
 	require.NoError(t, err)
 	u.httpClient = &http.Client{Transport: transport}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -281,12 +285,12 @@ func TestParcaSymbolUploaderRetryRequired(t *testing.T) {
 		attempts := make(chan time.Time, 3)
 		unrelated := false
 		client := &symbolUploadClient{
-			should: func(req *debuginfopb.ShouldInitiateUploadRequest) *debuginfopb.ShouldInitiateUploadResponse {
+			should: func(req *debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error) {
 				if req.BuildId == "unrelated" {
 					unrelated = true
-					return &debuginfopb.ShouldInitiateUploadResponse{}
+					return &debuginfopb.ShouldInitiateUploadResponse{}, nil
 				}
-				return &debuginfopb.ShouldInitiateUploadResponse{ShouldInitiateUpload: true}
+				return &debuginfopb.ShouldInitiateUploadResponse{ShouldInitiateUpload: true}, nil
 			},
 			initiate: func(req *debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error) {
 				attempt := negotiations.Add(1)
@@ -344,11 +348,11 @@ func TestParcaSymbolUploaderPreflightCompatibility(t *testing.T) {
 			var checks atomic.Int32
 			negotiations := 0
 			client := &symbolUploadClient{
-				should: func(*debuginfopb.ShouldInitiateUploadRequest) *debuginfopb.ShouldInitiateUploadResponse {
+				should: func(*debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error) {
 					if checks.Add(1) > 1 {
-						return &debuginfopb.ShouldInitiateUploadResponse{}
+						return &debuginfopb.ShouldInitiateUploadResponse{}, nil
 					}
-					return response
+					return response, nil
 				},
 				initiate: func(*debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error) {
 					negotiations++
@@ -448,7 +452,7 @@ func TestParcaSymbolUploaderCancellation(t *testing.T) {
 				return nil, ctx.Err()
 			},
 		}
-		u, err := NewParcaSymbolUploader(client, 16, false, 4, 1, t.TempDir(), prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}))
+		u, err := NewParcaSymbolUploader(client, 16, false, 4, 1, t.TempDir(), prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}), nil)
 		require.NoError(t, err)
 		fileName := filepath.Join(t.TempDir(), "artifact")
 		require.NoError(t, os.WriteFile(fileName, []byte(symbolUploadContent), 0o600))
@@ -465,12 +469,12 @@ func TestParcaSymbolUploaderDeferredCancellation(t *testing.T) {
 		defer cancel()
 		var checks atomic.Int32
 		client := &symbolUploadClient{
-			should: func(*debuginfopb.ShouldInitiateUploadRequest) *debuginfopb.ShouldInitiateUploadResponse {
+			should: func(*debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error) {
 				checks.Add(1)
-				return &debuginfopb.ShouldInitiateUploadResponse{RetryRequired: true}
+				return &debuginfopb.ShouldInitiateUploadResponse{RetryRequired: true}, nil
 			},
 		}
-		u, err := NewParcaSymbolUploader(client, 2, false, 4, 1, t.TempDir(), prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}))
+		u, err := NewParcaSymbolUploader(client, 2, false, 4, 1, t.TempDir(), prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}), nil)
 		require.NoError(t, err)
 		done := make(chan error, 1)
 		go func() { done <- u.Run(ctx) }()
@@ -484,5 +488,161 @@ func TestParcaSymbolUploaderDeferredCancellation(t *testing.T) {
 		time.Sleep(10 * time.Minute)
 		synctest.Wait()
 		require.EqualValues(t, 2, checks.Load(), "shutdown must cancel scheduled retries")
+	})
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestParcaSymbolUploaderAuthDisable(t *testing.T) {
+	for _, code := range []codes.Code{codes.Unauthenticated, codes.PermissionDenied} {
+		t.Run(code.String(), func(t *testing.T) {
+			var logs syncLogBuffer
+			log.Setup(&logs, "logfmt", slog.LevelInfo)
+			t.Cleanup(func() {
+				log.Setup(os.Stderr, "logfmt", slog.LevelInfo)
+			})
+
+			synctest.Test(t, func(t *testing.T) {
+				var checks, negotiations, finishes atomic.Int32
+
+				uploadErrors := prometheus.NewCounterVec(prometheus.CounterOpts{
+					Name: "debuginfo_upload_errors_total",
+				}, []string{"code"})
+
+				client := &symbolUploadClient{
+					should: func(*debuginfopb.ShouldInitiateUploadRequest) (*debuginfopb.ShouldInitiateUploadResponse, error) {
+						checks.Add(1)
+						return nil, status.Error(code, "bearer token is required")
+					},
+					initiate: func(*debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error) {
+						negotiations.Add(1)
+						return &debuginfopb.InitiateUploadResponse{}, nil
+					},
+					finish: func(*debuginfopb.MarkUploadFinishedRequest) error {
+						finishes.Add(1)
+						return nil
+					},
+				}
+
+				dir := t.TempDir()
+				fileName := filepath.Join(dir, "artifact")
+				require.NoError(t, os.WriteFile(fileName, []byte(symbolUploadContent), 0o600))
+				u, err := NewParcaSymbolUploader(
+					client,
+					16,
+					false,
+					16,
+					1,
+					dir,
+					prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}),
+					uploadErrors,
+				)
+				require.NoError(t, err)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- u.Run(ctx) }()
+				t.Cleanup(func() {
+					cancel()
+					require.NoError(t, <-done)
+				})
+
+				for id := uint64(1); id <= 4; id++ {
+					u.Upload(ctx, libpf.NewFileID(id, 0), fileName, "build-id", "", func() (pfelf.ReadAtCloser, error) {
+						return os.Open(fileName)
+					})
+				}
+				synctest.Wait()
+
+				require.EqualValues(t, 1, checks.Load(), "auth rejection must disable further uploads after the first failure")
+				require.EqualValues(t, 1, testutil.ToFloat64(uploadErrors.WithLabelValues(code.String())))
+
+				logOut := logs.String()
+				require.Equal(t, 1, strings.Count(logOut, "level=ERROR"), "auth rejection must log one ERROR")
+				require.Contains(t, logOut, "debuginfo upload: server rejected credentials: bearer token is required; fix the token and restart, or pass --debuginfo-upload-disable")
+				require.Equal(t, 0, strings.Count(logOut, "level=WARN"), "auth rejection must not spam WARN logs")
+
+				// Subsequent Upload calls and elapsed time must not probe or retry.
+				time.Sleep(10 * time.Minute)
+				u.Upload(ctx, libpf.NewFileID(5, 0), fileName, "build-id", "", func() (pfelf.ReadAtCloser, error) {
+					return os.Open(fileName)
+				})
+				synctest.Wait()
+				require.EqualValues(t, 1, checks.Load())
+				require.Zero(t, negotiations.Load())
+				require.Zero(t, finishes.Load())
+				require.Equal(t, 1, strings.Count(logs.String(), "level=ERROR"))
+			})
+		})
+	}
+}
+
+func TestParcaSymbolUploaderInitiateAuthFailure(t *testing.T) {
+	var logs syncLogBuffer
+	log.Setup(&logs, "logfmt", slog.LevelInfo)
+	t.Cleanup(func() {
+		log.Setup(os.Stderr, "logfmt", slog.LevelInfo)
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		var negotiations atomic.Int32
+		uploadErrors := prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "debuginfo_upload_errors_total",
+		}, []string{"code"})
+		client := &symbolUploadClient{
+			initiate: func(*debuginfopb.InitiateUploadRequest) (*debuginfopb.InitiateUploadResponse, error) {
+				negotiations.Add(1)
+				return nil, status.Error(codes.PermissionDenied, "permission denied")
+			},
+		}
+
+		dir := t.TempDir()
+		fileName := filepath.Join(dir, "artifact")
+		require.NoError(t, os.WriteFile(fileName, []byte(symbolUploadContent), 0o600))
+		u, err := NewParcaSymbolUploader(
+			client,
+			16,
+			false,
+			8,
+			1,
+			dir,
+			prometheus.NewCounter(prometheus.CounterOpts{Name: "upload_bytes"}),
+			uploadErrors,
+		)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- u.Run(ctx) }()
+		t.Cleanup(func() {
+			cancel()
+			require.NoError(t, <-done)
+		})
+
+		for id := uint64(1); id <= 2; id++ {
+			u.Upload(ctx, libpf.NewFileID(id, 0), fileName, "build-id", "", func() (pfelf.ReadAtCloser, error) {
+				return os.Open(fileName)
+			})
+		}
+		synctest.Wait()
+
+		require.EqualValues(t, 1, negotiations.Load(), "InitiateUpload must not retry 3 times on PermissionDenied")
+		require.EqualValues(t, 1, testutil.ToFloat64(uploadErrors.WithLabelValues(codes.PermissionDenied.String())))
+		require.Equal(t, 1, strings.Count(logs.String(), "level=ERROR"))
+		require.Equal(t, 0, strings.Count(logs.String(), "level=WARN"))
 	})
 }
