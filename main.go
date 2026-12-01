@@ -779,13 +779,14 @@ func mainWithExitCode() flags.ExitCode {
 
 	if ctl := gpuControl.Load(); ctl != nil {
 		// Workload settings match processes by the service.name profiles
-		// carry, else by the one OTel infers from their pod.
+		// carry, else by the one OTel infers from their pod, and by their
+		// pod's labels.
 		labels := parcaReporter.ProcessLabels()
 		ctl.NameWith(control.Namers{
 			Resource: func(pid int) (attribute.Set, bool) { return processResource(libpf.PID(pid)) },
-			Workload: func(pid int) (string, string, bool) {
+			Workload: func(pid int) (control.Pod, bool) {
 				w, ok := labels.Workload(libpf.PID(pid))
-				return w.Name, w.Namespace, ok
+				return control.Pod{Name: w.Name, Namespace: w.Namespace, Labels: w.Labels}, ok
 			},
 		})
 	}

@@ -449,9 +449,19 @@ func TestWorkloadSettings(t *testing.T) {
 }
 
 func TestWorkloadMatch(t *testing.T) {
+	gold := map[string]string{"tier": "gold"}
 	c := schedConfig{workloads: []workloadRule{
 		{name: "a"}, {name: "a", namespace: "prod"}, {name: "b", namespace: "dev"},
+		{podLabels: gold}, {name: "c", podLabels: map[string]string{"tier": "gold", "gpu": "h100"}},
+		{namespace: "prod", podLabels: gold},
 	}}
+	labeled := func(id Identity, kv ...string) Identity {
+		id.PodLabels = map[string]string{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			id.PodLabels[kv[i]] = kv[i+1]
+		}
+		return id
+	}
 	for _, tc := range []struct {
 		id   Identity
 		want int
@@ -464,6 +474,15 @@ func TestWorkloadMatch(t *testing.T) {
 		{Identity{Name: "b"}, -1},
 		{Identity{Name: "b", K8sNamespace: "dev"}, 2},
 		{Identity{Name: "c"}, -1},
+		// Pod labels: every label must match; the first rule that fits wins,
+		// and a rule with a namespace beats one without.
+		{labeled(Identity{}, "tier", "gold"), 3},
+		{labeled(Identity{Name: "x"}, "tier", "silver"), -1},
+		{labeled(Identity{Name: "a"}, "tier", "gold"), 0},
+		{labeled(Identity{Name: "c"}, "tier", "gold", "gpu", "h100"), 3},
+		{labeled(Identity{Name: "x", K8sNamespace: "prod"}, "tier", "gold"), 5},
+		{labeled(Identity{Name: "a", K8sNamespace: "prod"}, "tier", "gold"), 1},
+		{labeled(Identity{Name: "x"}, "gpu", "h100"), -1},
 	} {
 		if got := c.workload(tc.id); got != tc.want {
 			t.Errorf("%+v: rule %d, want %d", tc.id, got, tc.want)

@@ -174,6 +174,10 @@ workloads:
   - name: vllm
     namespace: ml
     window: 50ms
+  - pod_labels:
+      example.com/pc-sampling: "true"
+    pc_sampling: true
+    gap: 270ms
   - name: batch
     pc_sampling: false
     kernel_stats: true
@@ -187,12 +191,13 @@ workloads:
 		t.Fatal(err)
 	}
 	f20, f15, rl, w50, off, on := uint32(20), uint32(15), uint32(1000), 50*time.Millisecond, false, true
-	bt, mr, hw := 100*time.Microsecond, 2*time.Second, uint32(32)
+	bt, mr, hw, g270 := 100*time.Microsecond, 2*time.Second, uint32(32), 270*time.Millisecond
 	want := base
 	want.Factor = f15
 	want.Workloads = []WorkloadSettings{
 		{Name: "vllm", Factor: &f20, RateLimit: &rl},
 		{Name: "vllm", Namespace: "ml", Window: &w50},
+		{PodLabels: map[string]string{"example.com/pc-sampling": "true"}, PCSampling: &on, Gap: &g270},
 		{Name: "batch", PCSampling: &off, KernelStats: &on, BlockingCalls: &on,
 			BlockingThreshold: &bt, MetadataRefresh: &mr, PCHWBufferMB: &hw},
 	}
@@ -213,7 +218,13 @@ workloads:
 	if f := c.features; f != 0 {
 		t.Errorf("global features %b", f)
 	}
-	if ps := c.workloads[2].settings; ps.features != featureKernelStats|featureBlockingCalls || ps.blockingThresholdUs != 100 ||
+	if w := c.workloads[2]; w.label != "{example.com/pc-sampling=true}" || w.settings.noPCSampling || w.settings.gapMs != 270 {
+		t.Errorf("pod label rule: %+v", w)
+	}
+	if l := (WorkloadSettings{Name: "vllm", Namespace: "ml", PodLabels: map[string]string{"b": "2", "a": "1"}}).Label(); l != "ml/vllm{a=1,b=2}" {
+		t.Errorf("label %q", l)
+	}
+	if ps := c.workloads[3].settings; ps.features != featureKernelStats|featureBlockingCalls || ps.blockingThresholdUs != 100 ||
 		ps.metadataRefreshMs != 2000 || ps.pcHWBufferMB != 32 {
 		t.Errorf("batch: %+v", ps)
 	}
@@ -222,7 +233,11 @@ workloads:
 	}
 
 	for _, bad := range []string{
-		"workloads:\n  - factor: 20\n",                                               // no name
+		"workloads:\n  - factor: 20\n",                                               // no name or pod labels
+		"workloads:\n  - namespace: x\n",                                             // namespace alone
+		"workloads:\n  - pod_labels: {}\n",                                           // no pod labels
+		"workloads:\n  - pod_labels: {\"\": a}\n",                                    // empty key
+		"workloads:\n  - pod_labels: {a: b}\n  - pod_labels: {a: b}\n",               // twice
 		"workloads:\n  - name: a\n  - name: a\n",                                     // twice
 		"workloads:\n  - name: a\n    factor: 4\n",                                   // out of range
 		"workloads:\n  - name: a\n    turn: 1s\n",                                    // global only

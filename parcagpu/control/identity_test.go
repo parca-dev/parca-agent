@@ -14,6 +14,7 @@
 package control
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -29,7 +30,8 @@ func resource(kv ...string) attribute.Set {
 }
 
 func TestIdentify(t *testing.T) {
-	pod := Namers{Workload: func(int) (string, string, bool) { return "deploy", "ml", true }}
+	labels := map[string]string{"tier": "gold"}
+	pod := Namers{Workload: func(int) (Pod, bool) { return Pod{"deploy", "ml", labels}, true }}
 	for _, tc := range []struct {
 		name  string
 		n     Namers
@@ -41,13 +43,13 @@ func TestIdentify(t *testing.T) {
 		{"resource", Namers{}, resource("service.name", "vllm", "service.namespace", "prod"),
 			Identity{Name: "vllm", ServiceNamespace: "prod"}, true},
 		{"resource beats pod", pod, resource("service.name", "vllm"),
-			Identity{Name: "vllm", K8sNamespace: "ml"}, true},
-		{"pod", pod, attribute.Set{}, Identity{Name: "deploy", K8sNamespace: "ml"}, false},
+			Identity{Name: "vllm", K8sNamespace: "ml", PodLabels: labels}, true},
+		{"pod", pod, attribute.Set{}, Identity{Name: "deploy", K8sNamespace: "ml", PodLabels: labels}, false},
 		{"unknown_service is no name", pod, resource("service.name", "unknown_service:python"),
-			Identity{Name: "deploy", K8sNamespace: "ml"}, false},
+			Identity{Name: "deploy", K8sNamespace: "ml", PodLabels: labels}, false},
 	} {
 		id, named := identify(tc.n, 1, tc.res)
-		if id != tc.want || named != tc.named {
+		if !reflect.DeepEqual(id, tc.want) || named != tc.named {
 			t.Errorf("%s: %+v %v, want %+v %v", tc.name, id, named, tc.want, tc.named)
 		}
 	}
@@ -68,9 +70,9 @@ func TestProcsNaming(t *testing.T) {
 			}
 			return resource("service.name", "early"), true
 		},
-		Workload: func(int) (string, string, bool) {
+		Workload: func(int) (Pod, bool) {
 			podLookups++
-			return "deploy", "ml", podSeen
+			return Pod{"deploy", "ml", map[string]string{"tier": "gold"}}, podSeen
 		},
 	})
 	name := func(pid int) string { _, id := ps.lookup(pid); return id.Name }
@@ -127,6 +129,20 @@ func TestProcsNaming(t *testing.T) {
 	if podLookups != before {
 		t.Fatal("looked the pod up again after it was found")
 	}
+
+	// A process its resource names still gets its pod's namespace and
+	// labels once discovery sees the pod, and keeps its name.
+	podSeen = false
+	ps.active(4, resource("service.name", "named"))
+	podSeen = true
+	ps.mu.Lock()
+	ps.m[4].podLookup = time.Time{}
+	ps.mu.Unlock()
+	ps.active(4, attribute.Set{})
+	if _, id := ps.lookup(4); id.Name != "named" || id.K8sNamespace != "ml" || id.PodLabels["tier"] != "gold" {
+		t.Fatalf("named process after pod lookup: %+v", id)
+	}
+	ps.forget(4)
 
 	// Prune drops what procctl doesn't control once idle.
 	ps.prune(func(pid int) bool { return pid == 1 }, time.Now().Add(time.Hour), time.Minute)

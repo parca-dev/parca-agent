@@ -77,26 +77,38 @@ type schedConfig struct {
 // workloadRule gives the processes of one workload their own settings.
 type workloadRule struct {
 	name, namespace string
+	podLabels       map[string]string
 	label           string // WorkloadSettings.Label
 	settings        procSettings
 }
 
-// workload returns the index of the rule id matches, or -1. A rule with a
-// namespace beats one without.
-func (c *schedConfig) workload(id Identity) int {
-	if id.Name == "" {
-		return -1
+// matches reports whether id fits every condition r sets.
+func (r workloadRule) matches(id Identity) bool {
+	if r.name != "" && r.name != id.Name {
+		return false
 	}
+	if r.namespace != "" && r.namespace != id.ServiceNamespace && r.namespace != id.K8sNamespace {
+		return false
+	}
+	for k, v := range r.podLabels {
+		if got, ok := id.PodLabels[k]; !ok || got != v {
+			return false
+		}
+	}
+	return true
+}
+
+// workload returns the index of the first rule id matches, or -1. A rule
+// with a namespace beats one without.
+func (c *schedConfig) workload(id Identity) int {
 	found := -1
 	for i, w := range c.workloads {
 		switch {
-		case w.name != id.Name:
-		case w.namespace == "":
-			if found < 0 {
-				found = i
-			}
-		case w.namespace == id.ServiceNamespace || w.namespace == id.K8sNamespace:
+		case !w.matches(id):
+		case w.namespace != "":
 			return i
+		case found < 0:
+			found = i
 		}
 	}
 	return found
