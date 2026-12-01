@@ -88,12 +88,16 @@ func (e *Exporter) AddProducer(p ProducerConfig) {
 	e.producers = append(e.producers, p)
 }
 
-func (e *Exporter) report(ctx context.Context) error {
+// collect gathers one export's metrics from the producers: the host
+// resource first, holding a scope per producer that reported host metrics,
+// then the resources the producers added. The host resource is left out if
+// no producer reported host metrics.
+func (e *Exporter) collect() (pmetric.Metrics, error) {
 	m := pmetric.NewMetrics()
 	r := m.ResourceMetrics().AppendEmpty()
 	r.SetSchemaUrl(processlabels.SchemaURL)
 	if err := r.Resource().Attributes().FromRaw(e.resourceAttrs); err != nil {
-		return err
+		return m, err
 	}
 	processlabels.PutExternalAttributes(r.Resource().Attributes(), e.externalLabels)
 	// Collected separately and appended last so the host resource stays
@@ -107,7 +111,19 @@ func (e *Exporter) report(ctx context.Context) error {
 			slog.Warn("metrics producer failed to produce", "scope", p.ScopeName, "err", err)
 		}
 	}
+	r.ScopeMetrics().RemoveIf(func(s pmetric.ScopeMetrics) bool { return s.Metrics().Len() == 0 })
+	if r.ScopeMetrics().Len() == 0 {
+		m = pmetric.NewMetrics()
+	}
 	others.MoveAndAppendTo(m.ResourceMetrics())
+	return m, nil
+}
+
+func (e *Exporter) report(ctx context.Context) error {
+	m, err := e.collect()
+	if err != nil {
+		return err
+	}
 
 	dpc := m.DataPointCount()
 	if dpc == 0 {

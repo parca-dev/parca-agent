@@ -98,3 +98,47 @@ func TestExternalLabelsPreserveHostAndProcessResources(t *testing.T) {
 	require.Equal(t, "workload-container", process["container.id"])
 	require.Equal(t, "gpu-node", process["host.name"])
 }
+
+// processOnlyProducer reports one process resource and no host metrics,
+// like the kernel stats producer.
+type processOnlyProducer struct{}
+
+func (processOnlyProducer) Collect(ctx context.Context) error {
+	<-ctx.Done()
+	return nil
+}
+
+func (processOnlyProducer) Produce(_ pmetric.MetricSlice, resources pmetric.ResourceMetricsSlice) error {
+	rm := resources.AppendEmpty()
+	rm.Resource().Attributes().PutInt("process.pid", 7)
+	m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("process.metric")
+	m.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
+	return nil
+}
+
+func TestCollectLeavesOutEmptyHostScopes(t *testing.T) {
+	host := gpumetrics.NewProducer(idleCollector{})
+	e := NewExporter(nil, time.Second, map[string]any{"host.name": "gpu-node"}, nil)
+	e.AddProducer(ProducerConfig{Producer: host, ScopeName: gpumetrics.ScopeName})
+	e.AddProducer(ProducerConfig{Producer: processOnlyProducer{}, ScopeName: "process.only"})
+
+	// No host metrics: only the process resource is sent.
+	m, err := e.collect()
+	require.NoError(t, err)
+	require.Equal(t, 1, m.ResourceMetrics().Len())
+	require.Equal(t, map[string]any{"process.pid": int64(7)},
+		m.ResourceMetrics().At(0).Resource().Attributes().AsRaw())
+
+	// Host metrics: the host resource holds only the scope that has them.
+	host.RecordHost(func(b *gpumetrics.MetricBuffer) {
+		b.Points(gpumetrics.MetricGPUUtilization).AppendEmpty().SetDoubleValue(0.8)
+	})
+	m, err = e.collect()
+	require.NoError(t, err)
+	require.Equal(t, 2, m.ResourceMetrics().Len())
+	hostRM := m.ResourceMetrics().At(0)
+	require.Equal(t, "gpu-node", hostRM.Resource().Attributes().AsRaw()["host.name"])
+	require.Equal(t, 1, hostRM.ScopeMetrics().Len())
+	require.Equal(t, gpumetrics.ScopeName, hostRM.ScopeMetrics().At(0).Scope().Name())
+}
