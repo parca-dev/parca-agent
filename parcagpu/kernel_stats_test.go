@@ -15,6 +15,7 @@ package parcagpu
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -25,14 +26,37 @@ import (
 )
 
 // kernelStatsResourcer names each process by PID and drops PIDs in drop.
-type kernelStatsResourcer struct{ drop map[uint32]bool }
+// If calls is set, it counts the calls per PID and puts the count in
+// "resolve.count", so a test can see which resolution a resource came from.
+type kernelStatsResourcer struct {
+	drop  map[uint32]bool
+	calls map[uint32]int
+}
 
 func (r kernelStatsResourcer) PutResource(pid uint32, attrs pcommon.Map) bool {
 	if r.drop[pid] {
 		return false
 	}
 	attrs.PutInt("process.pid", int64(pid))
+	if r.calls != nil {
+		r.calls[pid]++
+		attrs.PutInt("resolve.count", int64(r.calls[pid]))
+	}
 	return true
+}
+
+// fakeProcs answers procStat; a PID not in it is running with start time 1.
+type fakeProcs map[uint32]*procStat
+
+func (f fakeProcs) stat(pid uint32) (procStat, bool) {
+	st, ok := f[pid]
+	if !ok {
+		return procStat{state: 'S', startTime: 1}, true
+	}
+	if st == nil {
+		return procStat{}, false
+	}
+	return *st, true
 }
 
 // fakeDevices answers deviceUUID from a map keyed by pid and CUDA ordinal.
@@ -47,6 +71,7 @@ func (d fakeDevices) uuid(pid, dev uint32) (string, bool) {
 // "GPU-<pid>-<dev>", unless devices is given.
 func newTestProducer(r kernelStatsResourcer, devices ...fakeDevices) *KernelStatsProducer {
 	p := NewKernelStatsProducer(r)
+	p.procStat = fakeProcs{}.stat
 	if len(devices) > 0 {
 		p.deviceUUID = devices[0].uuid
 	} else {
@@ -186,6 +211,7 @@ func TestKernelStatsProducerWaitsForDeviceUUID(t *testing.T) {
 
 	// Settled: a later change of mapping doesn't change the series.
 	devices[[2]uint32{10, 0}] = "GPU-bbbb"
+	p.AddKernelStats(statsEvent(10, 1, 0, 1, 1, 0), "k")
 	require.Equal(t, "GPU-aaaa", produce(t, p)[10]["k/1"].hwID)
 }
 
@@ -204,9 +230,125 @@ func TestKernelStatsProducerExportsWithoutDeviceUUID(t *testing.T) {
 	require.Equal(t, point{3, 1, ""}, produce(t, p)[10]["k/1"])
 
 	devices[[2]uint32{10, 0}] = "GPU-late"
-	require.Equal(t, "", produce(t, p)[10]["k/1"].hwID)
+	p.AddKernelStats(statsEvent(10, 1, 0, 1, 1, 0), "k")
+	got := produce(t, p)[10]
+	require.Contains(t, got, "k/1")
+	require.Equal(t, "", got["k/1"].hwID)
 
 	// A series that starts after the mapping arrived gets it.
-	p.AddKernelStats(statsEvent(10, 1, 0, 2, 1, 1), "k")
+	p.AddKernelStats(statsEvent(10, 2, 0, 2, 1, 1), "k")
 	require.Equal(t, "GPU-late", produce(t, p)[10]["k/2"].hwID)
+}
+
+func TestKernelStatsProducerExportsOnlyChangedSeries(t *testing.T) {
+	p := newTestProducer(kernelStatsResourcer{})
+	p.AddKernelStats(statsEvent(10, 0, 0, 1, 1, 1e9), "a")
+	p.AddKernelStats(statsEvent(10, 0, 0, 1, 1, 1e9), "b")
+	require.Len(t, produce(t, p)[10], 2)
+
+	// Nothing ran: nothing is sent.
+	require.Empty(t, produce(t, p))
+
+	// Only the series that moved is sent, still cumulative.
+	p.AddKernelStats(statsEvent(10, 1, 0, 1, 2, 1e9), "b")
+	require.Equal(t, map[int64]map[string]point{
+		10: {"b/1": {3, 2, "GPU-10-0"}},
+	}, produce(t, p))
+}
+
+func TestKernelStatsProducerDropsExitedProcess(t *testing.T) {
+	for name, exit := range map[string]*procStat{
+		"gone":   nil,
+		"zombie": {state: 'Z', startTime: 1},
+		"reused": {state: 'S', startTime: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			procs := fakeProcs{}
+			p := newTestProducer(kernelStatsResourcer{})
+			p.procStat = procs.stat
+
+			p.AddKernelStats(statsEvent(10, 0, 0, 1, 1, 1), "k")
+			require.Contains(t, produce(t, p), int64(10))
+
+			// Deltas from its last firing, then it exits: they still go
+			// out, and so do ones read before the next Produce.
+			p.AddKernelStats(statsEvent(10, 1, 0, 1, 1, 1), "k")
+			procs[10] = exit
+			require.Equal(t, int64(2), produce(t, p)[10]["k/1"].execs)
+			p.AddKernelStats(statsEvent(10, 2, 0, 1, 1, 1), "k")
+			require.Equal(t, int64(3), produce(t, p)[10]["k/1"].execs)
+
+			// Then it is forgotten.
+			require.Empty(t, produce(t, p))
+			p.mu.Lock()
+			require.NotContains(t, p.procs, uint32(10))
+			p.mu.Unlock()
+		})
+	}
+}
+
+func TestKernelStatsProducerExitedProcessSkipsDeviceWait(t *testing.T) {
+	procs := fakeProcs{}
+	p := newTestProducer(kernelStatsResourcer{}, fakeDevices{})
+	p.procStat = procs.stat
+
+	p.AddKernelStats(statsEvent(10, 0, 0, 1, 3, 1e9), "k")
+	require.Empty(t, produce(t, p), "held back for the device's UUID")
+
+	// The process won't report its UUID any more: send without it.
+	procs[10] = nil
+	require.Equal(t, point{3, 1, ""}, produce(t, p)[10]["k/1"])
+}
+
+func TestKernelStatsProducerResolvesResourceOnce(t *testing.T) {
+	r := kernelStatsResourcer{calls: map[uint32]int{}}
+	p := newTestProducer(r)
+
+	resolveCount := func() int64 {
+		rms := pmetric.NewResourceMetricsSlice()
+		require.NoError(t, p.Produce(pmetric.NewMetricSlice(), rms))
+		require.Equal(t, 1, rms.Len())
+		v, ok := rms.At(0).Resource().Attributes().Get("resolve.count")
+		require.True(t, ok)
+		return v.Int()
+	}
+	for i := range uint32(3) {
+		p.AddKernelStats(statsEvent(10, i, 0, 1, 1, 1), "k")
+		require.Equal(t, int64(1), resolveCount())
+	}
+	require.Equal(t, 1, r.calls[10])
+
+	// A dropped process isn't asked about again either.
+	r.drop = map[uint32]bool{20: true}
+	p.resourcer = r
+	p.AddKernelStats(statsEvent(20, 0, 0, 1, 1, 1), "k")
+	p.AddKernelStats(statsEvent(10, 3, 0, 1, 1, 1), "k")
+	require.Equal(t, int64(1), resolveCount())
+	p.AddKernelStats(statsEvent(20, 1, 0, 1, 1, 1), "k")
+	rms := pmetric.NewResourceMetricsSlice()
+	require.NoError(t, p.Produce(pmetric.NewMetricSlice(), rms))
+	require.Zero(t, rms.Len())
+}
+
+func TestParseProcStat(t *testing.T) {
+	// The command name may hold spaces and parentheses.
+	line := "1234 (a) (b c)) S 1 1234 1234 0 -1 4194560 100 0 0 0 5 6 0 0 20 0 3 0 987654 1000 200"
+	st, ok := parseProcStat([]byte(line))
+	require.True(t, ok)
+	require.Equal(t, procStat{state: 'S', startTime: 987654}, st)
+
+	st, ok = parseProcStat([]byte("1 (x) Z 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 42 0 0"))
+	require.True(t, ok)
+	require.True(t, st.exited())
+
+	_, ok = parseProcStat([]byte("1 (x) S 0"))
+	require.False(t, ok)
+	_, ok = parseProcStat([]byte("garbage"))
+	require.False(t, ok)
+
+	// This process, read for real.
+	st, ok = readProcStat(uint32(os.Getpid()))
+	require.True(t, ok)
+	require.False(t, st.exited())
+	require.NotZero(t, st.startTime)
 }
