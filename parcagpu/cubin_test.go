@@ -68,6 +68,10 @@ func (r *cubinReports) ReportTraceEvent(tr *libpf.Trace, m *samples.TraceEventMe
 	return nil
 }
 
+// testKernelName stands in for CUPTI's interned (never freed) function name;
+// HandlePCSample reads it from this process's memory.
+var testKernelName = []byte("kernel\x00")
+
 func TestCubinMemoryCacheEvictionAndReplay(t *testing.T) {
 	gpu.SetCubinCodeCacheSize(0)
 	gpu.SetCubinCodeCacheSize(720)
@@ -99,7 +103,7 @@ func TestCubinMemoryCacheEvictionAndReplay(t *testing.T) {
 		pc := &gpu.CuptiPCSampleEvent{Pid: uint32(os.Getpid())}
 		pc.Data.CubinCRC, pc.Data.PCOffset = uint64(0xd001+i), 16
 		pc.Data.StallReasonCount = 2
-		copy(pc.FunctionName[:], "kernel")
+		pc.Data.FunctionNamePtr = uint64(uintptr(unsafe.Pointer(&testKernelName[0])))
 		pc.StallReasons[0] = gpu.CuptiStallReason{Index: 11, Samples: 3}
 		pc.StallReasons[1] = gpu.CuptiStallReason{Index: 13, Samples: 7}
 		gpu.HandlePCSample(pc, r)
@@ -139,7 +143,7 @@ func TestCubinMemoryCacheEvictionAndReplay(t *testing.T) {
 		check1.Data.CubinCRC, check1.Data.PCOffset = 0xd002, 16
 		check1.Data.StallReasonCount = 1
 		check1.StallReasons[0] = gpu.CuptiStallReason{Index: 11, Samples: 1}
-		copy(check1.FunctionName[:], "kernel")
+		check1.Data.FunctionNamePtr = uint64(uintptr(unsafe.Pointer(&testKernelName[0])))
 		gpu.HandlePCSample(check1, r)
 		return len(r.traces) == 1 &&
 			r.traces[0].CustomLabels[libpf.Intern("cuda_sass_instruction")].String() == "MOV"
@@ -199,7 +203,7 @@ func TestCubinMemoryCacheConcurrentSamples(t *testing.T) {
 				pc.Data.CubinCRC, pc.Data.PCOffset = crc, 16
 				pc.Data.StallReasonCount = 1
 				pc.StallReasons[0] = gpu.CuptiStallReason{Index: 11, Samples: 3}
-				copy(pc.FunctionName[:], "kernel")
+				pc.Data.FunctionNamePtr = uint64(uintptr(unsafe.Pointer(&testKernelName[0])))
 				gpu.HandlePCSample(pc, r)
 				if len(r.traces) != 1 {
 					t.Errorf("concurrent eviction dropped a sample for crc=%x", crc)
@@ -265,7 +269,7 @@ func TestCubinSamplesAndUploads(t *testing.T) {
 			pc := &gpu.CuptiPCSampleEvent{Pid: ev.Pid}
 			pc.Data.CubinCRC, pc.Data.PCOffset = ev.CubinCRC, 16
 			pc.Data.StallReasonCount = 3
-			copy(pc.FunctionName[:], "kernel")
+			pc.Data.FunctionNamePtr = uint64(uintptr(unsafe.Pointer(&testKernelName[0])))
 			pc.StallReasons[0] = gpu.CuptiStallReason{Index: 11, Samples: 3}
 			pc.StallReasons[1] = gpu.CuptiStallReason{Index: 12, Samples: 0}
 			pc.StallReasons[2] = gpu.CuptiStallReason{Index: 13, Samples: 7}

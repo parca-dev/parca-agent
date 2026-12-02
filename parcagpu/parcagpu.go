@@ -208,6 +208,10 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						continue
 					}
 					ev := (*gpu.CuptiKernelEvent)(unsafe.Pointer(&rec.RawSample[0]))
+					// Read the kernel name from process memory now, while the
+					// process is still alive (activity records mostly arrive in
+					// its exit flush); AddTimes then hits the cache.
+					gpu.ResolveKernelName(libpf.PID(ev.Pid), ev.NamePtr)
 					batch = append(batch, *ev)
 					if procs != nil {
 						procs.KernelActivity(int(ev.Pid), attribute.Set{})
@@ -239,6 +243,7 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						continue
 					}
 					ev := *(*gpu.CuptiPCSampleEvent)(unsafe.Pointer(&rec.RawSample[0]))
+					gpu.ResolveKernelName(libpf.PID(ev.Pid), ev.Data.FunctionNamePtr)
 					go gpu.HandlePCSample(&ev, rep)
 				case gpu.EventTypeStallReasonMap:
 					stallMapCount.Add(1)
@@ -305,7 +310,11 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						continue
 					}
 					ev := (*gpu.CuptiKernelStatsEvent)(unsafe.Pointer(&rec.RawSample[0]))
-					name := nullTerm(rec.RawSample[unsafe.Sizeof(gpu.CuptiKernelStatsEvent{}):])
+					// Newer shims send CUPTI's name pointer (resolved from
+					// process memory here, while the process is alive); older
+					// ones send the name inline.
+					name := gpu.KernelStatsName(ev,
+						rec.RawSample[unsafe.Sizeof(gpu.CuptiKernelStatsEvent{}):]).String()
 					kernelStats.AddKernelStats(ev, name)
 				case gpu.EventTypeDeviceInfo:
 					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiDeviceInfoEvent{})) {
