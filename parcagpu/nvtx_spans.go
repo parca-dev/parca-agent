@@ -130,6 +130,8 @@ type NvtxTracer struct {
 	// Overridable in tests.
 	now       func() time.Time
 	procAlive func(pid uint32) bool
+	// deviceUUID returns the UUID of CUDA ordinal dev in process pid.
+	deviceUUID func(pid, dev uint32) (string, bool)
 
 	stats nvtxStats
 }
@@ -147,6 +149,7 @@ type nvtxInput struct {
 }
 
 type nvtxProc struct {
+	pid              uint32
 	threads          map[uint32][]*nvtxSpan // open push/pop and start/end ranges, by thread
 	ranges           map[uint64]*nvtxSpan   // open start/end ranges, by range id
 	pendingEnds      map[uint64]nvtxPendingEnd
@@ -160,6 +163,10 @@ type nvtxProc struct {
 	resource         pcommon.Map
 	keep             bool
 	resourceCaptured bool
+	// hwIDs caches the GPU UUID of each CUDA ordinal once its mapping has
+	// arrived, because the mapping is dropped when the process exits, before
+	// its still open ranges are closed.
+	hwIDs map[uint32]string
 }
 
 type nvtxPendingEnd struct {
@@ -201,6 +208,7 @@ func NewNvtxTracer(cfg NvtxTracerConfig, resourcer ProcessResourcer, export Trac
 			_, err := os.Stat("/proc/" + strconv.FormatUint(uint64(pid), 10))
 			return err == nil
 		},
+		deviceUUID: loadDeviceUUID,
 	}
 }
 
@@ -311,6 +319,7 @@ func (t *NvtxTracer) proc(pid uint32) *nvtxProc {
 	}
 	if p == nil {
 		p = &nvtxProc{
+			pid:         pid,
 			threads:     make(map[uint32][]*nvtxSpan),
 			ranges:      make(map[uint64]*nvtxSpan),
 			pendingEnds: make(map[uint64]nvtxPendingEnd),
@@ -320,6 +329,7 @@ func (t *NvtxTracer) proc(pid uint32) *nvtxProc {
 			refilled:    t.now(),
 			out:         ptrace.NewSpanSlice(),
 			marks:       plog.NewLogRecordSlice(),
+			hwIDs:       make(map[uint32]string),
 		}
 		t.procs[pid] = p
 	}
@@ -346,6 +356,7 @@ func (t *NvtxTracer) open(p *nvtxProc, ev *samples.NvtxEvent, pushPop bool) *nvt
 		payload:  ev.Payload,
 		deviceID: ev.DeviceID,
 	}
+	t.hwID(p, s.deviceID) // caches it while the process's mapping exists
 	stack := p.threads[ev.TID]
 	if len(stack) > 0 {
 		parent := stack[len(stack)-1]
@@ -366,6 +377,25 @@ func (t *NvtxTracer) open(p *nvtxProc, ev *samples.NvtxEvent, pushPop bool) *nvt
 	}
 	p.threads[ev.TID] = append(stack, s)
 	return s
+}
+
+// hwID returns the UUID of p's CUDA ordinal dev, as NVML's GPU metrics carry
+// it in hw.id, or "" if parcagpu hasn't reported the mapping yet. After a late
+// attach that takes up to ~30 s; spans finished before then go without hw.id
+// rather than being held back.
+func (t *NvtxTracer) hwID(p *nvtxProc, dev uint32) string {
+	if dev == math.MaxUint32 {
+		return ""
+	}
+	if id, ok := p.hwIDs[dev]; ok {
+		return id
+	}
+	id, ok := t.deviceUUID(p.pid, dev)
+	if !ok {
+		return ""
+	}
+	p.hwIDs[dev] = id
+	return id
 }
 
 func (t *NvtxTracer) admitTrace(p *nvtxProc) bool {
@@ -432,6 +462,9 @@ func (t *NvtxTracer) finish(p *nvtxProc, s *nvtxSpan, endNs int64, unclosed bool
 	putColorPayload(attrs, s.color, s.payload)
 	if s.deviceID != math.MaxUint32 {
 		attrs.PutInt("cuda.device_id", int64(s.deviceID))
+		if hwID := t.hwID(p, s.deviceID); hwID != "" {
+			attrs.PutStr(attrHwID, hwID)
+		}
 	}
 	if !s.pushPop {
 		attrs.PutInt("nvtx.range_id", int64(s.rangeID))

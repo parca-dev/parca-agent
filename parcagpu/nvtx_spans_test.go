@@ -55,6 +55,7 @@ type nvtxHarness struct {
 	tr    *NvtxTracer
 	now   time.Time
 	alive map[uint32]bool
+	dev   uint32 // CUDA ordinal of the events ev feeds
 	spans []ptrace.Span
 	res   []pcommon.Map
 	marks []plog.LogRecord
@@ -66,6 +67,7 @@ func newHarness(t *testing.T, cfg NvtxTracerConfig) *nvtxHarness {
 		t:     t,
 		now:   time.Unix(1_800_000_000, 0),
 		alive: map[uint32]bool{testPID: true},
+		dev:   math.MaxUint32,
 	}
 	h.tr = NewNvtxTracer(cfg, fakeResourcer{}, func(_ context.Context, td ptrace.Traces) error {
 		for i := 0; i < td.ResourceSpans().Len(); i++ {
@@ -92,6 +94,7 @@ func newHarness(t *testing.T, cfg NvtxTracerConfig) *nvtxHarness {
 	})
 	h.tr.now = func() time.Time { return h.now }
 	h.tr.procAlive = func(pid uint32) bool { return h.alive[pid] }
+	h.tr.deviceUUID = func(uint32, uint32) (string, bool) { return "", false }
 	return h
 }
 
@@ -101,7 +104,7 @@ func (h *nvtxHarness) ev(tid uint32, kind samples.NvtxKind, domain uint32, range
 		TimeUnixNano: h.now.UnixNano() + atMs*int64(time.Millisecond),
 		PID:          testPID,
 		TID:          tid,
-		DeviceID:     math.MaxUint32,
+		DeviceID:     h.dev,
 		DomainID:     domain,
 		Kind:         kind,
 		RangeID:      rangeID,
@@ -285,6 +288,43 @@ func TestNvtxProcessExitClosesOpenRanges(t *testing.T) {
 			"ended at the process's last event")
 	}
 	assert.Empty(t, h.tr.procs)
+}
+
+func TestNvtxSpansCarryDeviceUUID(t *testing.T) {
+	h := newHarness(t, NvtxTracerConfig{})
+	devices := map[uint32]string{}
+	h.tr.deviceUUID = func(pid, dev uint32) (string, bool) {
+		id, ok := devices[dev]
+		return id, ok && pid == testPID
+	}
+
+	h.dev = 1
+	h.ev(7, samples.NvtxKindRangePush, 0, 0, "before_mapping", 0)
+	h.ev(7, samples.NvtxKindRangePop, 0, 0, "", 1)
+	devices[1] = "GPU-11111111-2222-3333-4444-555555555555"
+	h.ev(7, samples.NvtxKindRangePush, 0, 0, "mapped", 2)
+	h.ev(7, samples.NvtxKindRangePop, 0, 0, "", 3)
+	h.ev(7, samples.NvtxKindRangePush, 0, 0, "open_at_exit", 4)
+	h.dev = 0
+	h.ev(8, samples.NvtxKindRangePush, 0, 0, "unmapped_device", 4)
+	h.flush()
+
+	// The profiler drops the process's mapping when it exits, before the
+	// next flush closes its open ranges.
+	clear(devices)
+	h.alive[testPID] = false
+	h.flush()
+
+	require.Len(t, h.spans, 4)
+	before := h.span("before_mapping")
+	assert.Equal(t, int64(1), attr(before, "cuda.device_id"))
+	assert.Nil(t, attr(before, "hw.id"), "exported without hw.id before the mapping arrives")
+	assert.Equal(t, "GPU-11111111-2222-3333-4444-555555555555", attr(h.span("mapped"), "hw.id"))
+	assert.Equal(t, "GPU-11111111-2222-3333-4444-555555555555", attr(h.span("open_at_exit"), "hw.id"),
+		"kept after the mapping is dropped at exit")
+	unmapped := h.span("unmapped_device")
+	assert.Equal(t, int64(0), attr(unmapped, "cuda.device_id"))
+	assert.Nil(t, attr(unmapped, "hw.id"))
 }
 
 type lifetimeMetadata map[string]string
