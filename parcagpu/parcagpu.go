@@ -110,7 +110,7 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 
 	var lostEventsCount, readErrorCount, noDataCount atomic.Uint64
 	var cubinCount, pcSampleCount, stallMapCount, errorCount, unknownCount atomic.Uint64
-	var nvtxCount, nvtxNameCount, kernelStatsCount atomic.Uint64
+	var nvtxCount, nvtxNameCount, kernelStatsCount, cubinUnloadCount atomic.Uint64
 
 	// processBatch processes a batch of kernel timing events and reports completed traces.
 	processBatch := func(batch []gpu.CuptiKernelEvent) {
@@ -171,9 +171,10 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 				nvtx := nvtxCount.Swap(0)
 				nvtxName := nvtxNameCount.Swap(0)
 				ks := kernelStatsCount.Swap(0)
-				if cubin > 0 || pcs > 0 || stall > 0 || errs > 0 || nvtx > 0 || nvtxName > 0 || ks > 0 {
-					log.Debugf("[cuda] cupti_events: cubin=%d pcSample=%d stallMap=%d errors=%d nvtx=%d nvtxName=%d kernelStats=%d",
-						cubin, pcs, stall, errs, nvtx, nvtxName, ks)
+				unload := cubinUnloadCount.Swap(0)
+				if cubin > 0 || pcs > 0 || stall > 0 || errs > 0 || nvtx > 0 || nvtxName > 0 || ks > 0 || unload > 0 {
+					log.Debugf("[cuda] cupti_events: cubin=%d cubinUnload=%d pcSample=%d stallMap=%d errors=%d nvtx=%d nvtxName=%d kernelStats=%d",
+						cubin, unload, pcs, stall, errs, nvtx, nvtxName, ks)
 				}
 			case <-clearTicker.C:
 				// Periodically clean up all GPU trace fixers and report metrics.
@@ -226,6 +227,10 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						continue
 					}
 					ev := (*gpu.CuptiCubinEvent)(unsafe.Pointer(&rec.RawSample[0]))
+					// Track here, in ringbuf order with cubin_unloaded, not
+					// in the goroutine: a process's load must be recorded
+					// before its unload is handled.
+					gpu.TrackCubinLoad(ev)
 					go handleCubinLoaded(*ev, "", exeRep)
 				case gpu.EventTypeCubinLoadedFile:
 					cubinCount.Add(1)
@@ -234,6 +239,7 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						continue
 					}
 					ev := (*gpu.CuptiCubinFileEvent)(unsafe.Pointer(&rec.RawSample[0]))
+					gpu.TrackCubinLoad(&ev.CuptiCubinEvent)
 					// Copy the string before the ringbuf reader reuses RawSample.
 					go handleCubinLoaded(ev.CuptiCubinEvent, nullTerm(ev.Path[:]), exeRep)
 				case gpu.EventTypePCSample:
@@ -325,6 +331,24 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					// kernel stats export as hw.id. parcagpu replays it with
 					// the other metadata, so a late attach still gets it.
 					gpu.HandleDeviceInfoEvent((*gpu.CuptiDeviceInfoEvent)(unsafe.Pointer(&rec.RawSample[0])))
+				case gpu.EventTypeCubinUnloaded:
+					cubinUnloadCount.Add(1)
+					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiCubinUnloadedEvent{})) {
+						noDataCount.Add(1)
+						continue
+					}
+					// The process unloaded its last module with this CRC. The
+					// cubin is dropped once no process holds it and a grace
+					// period for in-flight samples has passed (MaybeClearAll).
+					gpu.HandleCubinUnloadedEvent((*gpu.CuptiCubinUnloadedEvent)(unsafe.Pointer(&rec.RawSample[0])))
+				case gpu.EventTypeLog:
+					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiLogEvent{})) {
+						noDataCount.Add(1)
+						continue
+					}
+					// parcagpu's own log records, at their level. Records
+					// replayed to a late-attaching agent are deduplicated.
+					gpu.HandleLogEvent((*gpu.CuptiLogEvent)(unsafe.Pointer(&rec.RawSample[0])))
 				default:
 					unknownCount.Add(1)
 				}
