@@ -55,6 +55,9 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/times"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 	"go.opentelemetry.io/otel/attribute"
+	otelmetric "go.opentelemetry.io/otel/metric"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 	"golang.org/x/sys/unix"
@@ -74,6 +77,11 @@ import (
 	"github.com/parca-dev/parca-agent/reporter/metadata"
 	"github.com/parca-dev/parca-agent/uploader"
 )
+
+// profilerMeterScope is the instrumentation scope of the profiler library's
+// metrics: the name upstream uses, so they match what the upstream collector
+// receiver emits.
+const profilerMeterScope = "go.opentelemetry.io/ebpf-profiler"
 
 var (
 	version string
@@ -185,10 +193,6 @@ func mainWithExitCode() flags.ExitCode {
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 	)
 
-	// Initialize metrics
-	meter := otel.Meter("go.opentelemetry.io/ebpf-profiler")
-	metrics.Start(meter)
-
 	// Surface OTel SDK errors (BSP export failures, drop counts, etc.) so
 	// a misconfigured trace/log endpoint doesn't fail silently -- the
 	// default handler is a no-op.
@@ -215,6 +219,7 @@ func mainWithExitCode() flags.ExitCode {
 		exporter         flags.Exporter
 		reporterTraceExp flags.Exporter
 		tp               trace.TracerProvider = noop.NewTracerProvider()
+		meterProvider    *sdkmetric.MeterProvider
 	)
 	if f.OTLP.Address != "" {
 		var err error
@@ -238,7 +243,23 @@ func mainWithExitCode() flags.ExitCode {
 		if err != nil {
 			log.Errorf("failed to create reporter trace exporter: %v", err)
 		}
+
+		meterProvider, err = flags.NewMeterProvider(ctx, version, f.OTLP.Exporter, f.OTLP.Address, f.Metadata.ExternalLabels)
+		if err != nil {
+			log.Errorf("failed to create metrics provider: %v", err)
+		}
 	}
+
+	// Initialize the profiler library's metrics. With a MeterProvider they
+	// are pushed over OTLP under the library's own instrumentation scope and
+	// names; without one Start gets a noop meter. Either way they still reach
+	// /metrics through the reporter (metrics.SetReporter below). Must run
+	// before anything calls metrics.Add/AddSlice, i.e. before NewTracer.
+	var meter otelmetric.Meter = metricnoop.NewMeterProvider().Meter(profilerMeterScope)
+	if meterProvider != nil {
+		meter = meterProvider.Meter(profilerMeterScope)
+	}
+	metrics.Start(meter)
 
 	isOfflineMode := len(f.OfflineMode.StoragePath) > 0
 	profileFormat := f.ProfileFormat()
@@ -865,6 +886,17 @@ func mainWithExitCode() flags.ExitCode {
 
 		if err := exporter.Shutdown(ctx); err != nil {
 			log.Infof("Failed to stop exporter: %v", err)
+		}
+	}
+
+	if meterProvider != nil {
+		// Shutdown flushes the last collection cycle before closing the
+		// exporter.
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := meterProvider.Shutdown(ctx); err != nil {
+			log.Infof("Failed to stop metrics provider: %v", err)
 		}
 	}
 

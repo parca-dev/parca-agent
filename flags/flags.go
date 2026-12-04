@@ -405,7 +405,7 @@ func (f FlagsLogs) ConfigureLogger() {
 // spans, and (with --otlp-logging) its own logs. Profile data does not travel
 // this path -- that is --remote-store-address plus --remote-store-format.
 type FlagsOTLP struct {
-	Address  string `help:"The endpoint to send the agent's own OTLP traces to."`
+	Address  string `help:"The endpoint to send the agent's own OTLP traces and metrics to."`
 	Exporter string `default:"grpc" enum:"grpc,http,stdout" help:"The OTLP exporter to use."`
 }
 
