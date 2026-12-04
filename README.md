@@ -328,7 +328,7 @@ Flags:
                                    requests to queue. If the queue is full,
                                    new requests will be dropped.
       --symbolizer-jit-disable     [deprecated] Disable JIT symbolization.
-      --otlp-address=STRING        The endpoint to send OTLP traces to.
+      --otlp-address=STRING        The endpoint to send OTLP traces and metrics to.
       --otlp-exporter="grpc"       The OTLP exporter to use.
       --object-file-pool-eviction-policy="lru"
                                    [deprecated] The eviction policy to use for
