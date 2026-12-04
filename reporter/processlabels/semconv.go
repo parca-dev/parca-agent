@@ -33,6 +33,9 @@ const (
 	AttrContainerID    = "container.id"
 	AttrHostName       = "host.name"
 	AttrK8sNodeName    = "k8s.node.name"
+	// AttrParcagpuVersion is the version of the parcagpu library a process
+	// runs, on the telemetry parcagpu produces.
+	AttrParcagpuVersion = "parcagpu.version"
 
 	// SchemaURL declares which convention version the keys above follow. It
 	// matches what upstream's OTLP reporter stamps, and is spelled out for the

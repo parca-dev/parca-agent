@@ -293,3 +293,25 @@ func TestProcessResourceRelabelDrop(t *testing.T) {
 	r := NewProcessResourcer(context.Background(), resolver, nil, "gpu-node", false, nil)
 	require.False(t, r.PutResource(4242, pcommon.NewMap()))
 }
+
+// TestProcessResourceParcagpuVersion checks a process running parcagpu has
+// its version on its GPU resource, and one that doesn't has none.
+func TestProcessResourceParcagpuVersion(t *testing.T) {
+	resolver := newResolver(t, nil, map[string]string{"comm": "python3"})
+	r := NewProcessResourcer(context.Background(), resolver, nil, "gpu-node", false, nil).(*processResourcer)
+	r.procRoot = t.TempDir()
+	r.parcagpuVersion = func(pid libpf.PID) string {
+		if pid == 4242 {
+			return "v0.4.2-3-gabcdef0"
+		}
+		return ""
+	}
+
+	attrs := pcommon.NewMap()
+	require.True(t, r.PutResource(4242, attrs))
+	require.Equal(t, "v0.4.2-3-gabcdef0", attrs.AsRaw()["parcagpu.version"])
+
+	attrs = pcommon.NewMap()
+	require.True(t, r.PutResource(4243, attrs))
+	require.NotContains(t, attrs.AsRaw(), "parcagpu.version")
+}
