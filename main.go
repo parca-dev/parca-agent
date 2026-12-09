@@ -735,9 +735,17 @@ func mainWithExitCode() flags.ExitCode {
 	}
 
 	if f.OffCPUThreshold > 0 {
-		if err := enableOffCPU(mainCtx, trc, f.OffCPUThreshold); err != nil {
+		offCPUProbe, err := enableOffCPU(mainCtx, trc, f.OffCPUThreshold)
+		if err != nil {
 			return flags.Failure("Failed to start off-cpu profiling: %v", err)
 		}
+		// The probe owns the kprobe and tracepoint links. If nothing references
+		// it, the GC closes their FDs and off-CPU profiling silently detaches.
+		defer func() {
+			if err := offCPUProbe.Unload(); err != nil {
+				log.Warnf("Failed to unload off-cpu probe: %v", err)
+			}
+		}()
 		log.Infof("Enabled off-cpu profiling")
 	}
 
@@ -1081,18 +1089,26 @@ func parseTracers(tracers string, symbolizeGo bool) (interpreterconfig.Config, e
 // enableOffCPU enables the off-CPU probe. Upstream only exposes it as a
 // collector extension factory; its create function ignores the settings apart
 // from the component ID the factory validates.
-func enableOffCPU(ctx context.Context, trc *tracer.Tracer, threshold float64) error {
+//
+// The tracer does not retain enabled probes, so the caller must keep the
+// returned probe reachable for as long as off-CPU profiling should run and
+// Unload it on shutdown, as the upstream collector receiver does.
+func enableOffCPU(ctx context.Context, trc *tracer.Tracer, threshold float64) (tracer.Probe, error) {
 	factory := offcpu.NewFactory()
 	ext, err := factory.Create(ctx, extension.Settings{ID: component.NewID(factory.Type())},
 		&offcpu.Config{Threshold: threshold})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	p, ok := ext.(interface{ Probe() tracer.Probe })
 	if !ok {
-		return fmt.Errorf("offcpu extension %T does not expose a probe", ext)
+		return nil, fmt.Errorf("offcpu extension %T does not expose a probe", ext)
 	}
-	return trc.Enable(ctx, p.Probe())
+	probe := p.Probe()
+	if err := trc.Enable(ctx, probe); err != nil {
+		return nil, err
+	}
+	return probe, nil
 }
 
 func killedBySIGKILL(state *os.ProcessState) bool {
