@@ -248,6 +248,7 @@ type reporterCounters struct {
 	memorySamples prometheus.Counter
 
 	debuginfoUploadRequestBytes prometheus.Counter
+	debuginfoUploadErrors       *prometheus.CounterVec
 }
 
 func newReporterCounters(reg prometheus.Registerer) *reporterCounters {
@@ -263,6 +264,10 @@ func newReporterCounters(reg prometheus.Registerer) *reporterCounters {
 		Name: "debuginfo_upload_request_bytes",
 		Help: "the total number of bytes uploaded in debuginfo upload requests",
 	})
+	debuginfoUploadErrors := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "debuginfo_upload_errors_total",
+		Help: "Total number of debuginfo upload errors by error code",
+	}, []string{"code"})
 	samplesByType := prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "parca_reporter_samples_total",
 		Help: "Total number of samples by type",
@@ -271,12 +276,14 @@ func newReporterCounters(reg prometheus.Registerer) *reporterCounters {
 	reg.MustRegister(emptySamples)
 	reg.MustRegister(skippedByRelabeling)
 	reg.MustRegister(debuginfoUploadRequestBytes)
+	reg.MustRegister(debuginfoUploadErrors)
 	reg.MustRegister(samplesByType)
 
 	return &reporterCounters{
 		emptySamples:                emptySamples,
 		skippedByRelabeling:         skippedByRelabeling,
 		debuginfoUploadRequestBytes: debuginfoUploadRequestBytes,
+		debuginfoUploadErrors:       debuginfoUploadErrors,
 		cpuSamples:                  samplesByType.WithLabelValues("cpu"),
 		gpuSamples:                  samplesByType.WithLabelValues("gpu"),
 		gpuPCSamples:                samplesByType.WithLabelValues("gpu_pc"),

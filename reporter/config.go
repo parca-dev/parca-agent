@@ -155,6 +155,7 @@ func newSharedReporterParts(cfg Config) (*sharedReporterParts, error) {
 			cfg.SymbolUploadConcurrency,
 			cfg.CacheDir,
 			counters.debuginfoUploadRequestBytes,
+			counters.debuginfoUploadErrors,
 		)
 		if err != nil {
 			return nil, err
