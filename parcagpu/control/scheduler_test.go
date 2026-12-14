@@ -532,3 +532,28 @@ func TestV3KnobsBySchema(t *testing.T) {
 		t.Errorf("schema 2: %+v", c)
 	}
 }
+
+// A process whose region another agent owns never takes a turn: it couldn't
+// be told to start or stop, so it would hold the GPU while the processes this
+// agent controls wait (every hand-over timing out).
+func TestForeignRegionTakesNoTurn(t *testing.T) {
+	foreign := proc(10, "A")
+	foreign.foreign = true
+	h := newHarness(t, ScopeGPU, foreign, proc(20, "A"), proc(30, "A"))
+	seen := map[int]bool{}
+	for i := 0; i < 40*4; i++ {
+		h.step(250 * time.Millisecond)
+		if p := h.sampler("A"); p != 0 {
+			seen[p] = true
+		}
+		if got := h.s.turns["GPU-41000000-0000-0000-0000-000000000000"]; got != nil && got.pid == 10 {
+			t.Fatalf("at %v: the foreign process holds the turn", h.now)
+		}
+	}
+	if !seen[20] || !seen[30] {
+		t.Errorf("owned processes sampled: %v, want 20 and 30", seen)
+	}
+	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
+		t.Errorf("hand-over timeouts %v, want 0", got)
+	}
+}
