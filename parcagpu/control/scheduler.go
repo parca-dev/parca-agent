@@ -133,6 +133,10 @@ func (c *schedConfig) label(i int) string {
 // target receives configuration; a *procctl.Client.
 type target interface {
 	Write(payload []byte) (uint64, error)
+	// Owned reports whether this agent owns the process's region, so that
+	// its writes take effect. Another agent (a second instance on the node,
+	// say) may own it.
+	Owned() bool
 }
 
 // schedProc is one process as the scheduler sees it.
@@ -258,7 +262,11 @@ func sampling(p *schedProc, mask uint32) bool {
 func (s *scheduler) candidates(now time.Time) map[string][]int {
 	out := map[string][]int{}
 	for pid, p := range s.procs {
-		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow {
+		// A process whose region another agent owns can't be told to start
+		// or stop: given a turn, it would hold it forever (every hand-over
+		// times out) while the processes this agent does control wait.
+		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow ||
+			!p.t.Owned() {
 			continue
 		}
 		for i := range p.state.Devices[:p.state.Num_devices] {

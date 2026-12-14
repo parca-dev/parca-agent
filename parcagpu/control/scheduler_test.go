@@ -16,6 +16,7 @@ package control
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
@@ -40,9 +41,15 @@ type fakeProc struct {
 	gen, applied uint64
 	cfg          ctlConfig
 	writes       int
+	foreign      bool // another agent owns the region: writes fail
 }
 
+func (f *fakeProc) Owned() bool { return !f.foreign }
+
 func (f *fakeProc) Write(b []byte) (uint64, error) {
+	if f.foreign {
+		return 0, errors.New("procctl: not the region owner")
+	}
 	f.gen += 2
 	f.writes++
 	if !f.stuck {
