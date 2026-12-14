@@ -34,6 +34,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	otelmetrics "go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	otellog "go.opentelemetry.io/otel/log"
 	lognoop "go.opentelemetry.io/otel/log/noop"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -320,4 +321,15 @@ func tracer(tp *sdktrace.TracerProvider, scope string) oteltrace.Tracer {
 		return tracenoop.NewTracerProvider().Tracer(scope)
 	}
 	return tp.Tracer(scope)
+}
+
+// ignoreSnapshotSource drops a probe snapshot source. Only the upstream
+// collector receiver sets one, and none of the probes parca-agent enables
+// produces snapshots. Writing them would need their profile types mapped in
+// profiletypes.go first, so a source set anyway is logged rather than lost
+// silently.
+func ignoreSnapshotSource(source samples.SnapshotSource) {
+	if source != nil {
+		log.Warnf("Probe snapshot profiles are not supported; ignoring snapshot source %T", source)
+	}
 }

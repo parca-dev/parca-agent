@@ -402,6 +402,11 @@ func (r *otlpProfilesReporter) flush(ctx context.Context) error {
 	return nil
 }
 
+// SetSnapshotSource implements reporter.Reporter; see ignoreSnapshotSource.
+func (r *otlpProfilesReporter) SetSnapshotSource(source samples.SnapshotSource) {
+	ignoreSnapshotSource(source)
+}
+
 func (r *otlpProfilesReporter) Stop() {
 	close(r.stopSignal)
 	if r.oomState != nil {
