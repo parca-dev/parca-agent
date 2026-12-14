@@ -529,3 +529,39 @@ func TestV3KnobsBySchema(t *testing.T) {
 	}
 }
 
+// A process is told to refresh its metadata every joinRefresh for its first
+// joinWindow under this agent, so that probes this agent attached next to
+// another profiler's get cubins within a second; then the configured period,
+// or the process's own (0). A shorter configured period stays.
+func TestJoinRefresh(t *testing.T) {
+	join := uint32(joinRefresh.Milliseconds())
+	for _, tc := range []struct {
+		name             string
+		configured, want uint32
+	}{{"default", 0, join}, {"longer", 60000, join}, {"shorter", 500, 500}} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := proc(10, "A")
+			h := newHarness(t, ScopeGPU, first)
+			h.s.cfg.metadataRefreshMs = tc.configured
+			h.step(250 * time.Millisecond)
+			if got := first.cfg.Metadata_refresh_ms; got != tc.want {
+				t.Errorf("first tick: metadata_refresh_ms %d, want %d", got, tc.want)
+			}
+			h.step(joinWindow / 2)
+			// A process that appears later gets its own window.
+			late := proc(20, "B")
+			h.procs = append(h.procs, late)
+			h.step(joinWindow/2 + time.Millisecond)
+			if got := first.cfg.Metadata_refresh_ms; got != tc.configured {
+				t.Errorf("after the window: metadata_refresh_ms %d, want %d", got, tc.configured)
+			}
+			if got := late.cfg.Metadata_refresh_ms; got != tc.want {
+				t.Errorf("late process: metadata_refresh_ms %d, want %d", got, tc.want)
+			}
+			h.step(joinWindow)
+			if got := late.cfg.Metadata_refresh_ms; got != tc.configured {
+				t.Errorf("late process after its window: metadata_refresh_ms %d, want %d", got, tc.configured)
+			}
+		})
+	}
+}
