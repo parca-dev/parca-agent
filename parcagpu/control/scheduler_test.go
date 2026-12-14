@@ -257,7 +257,9 @@ func TestSingleCandidate(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		h.step(time.Second)
 	}
-	if !a.on("A") || a.writes != 1 {
+	// The second write ends the join window's short metadata refresh (the
+	// incapable process's schema has no such knob).
+	if !a.on("A") || a.writes != 2 {
 		t.Errorf("on %v after %d writes", a.on("A"), a.writes)
 	}
 	if f := h.procs[1]; f.writes != 1 || f.cfg.Pc_sampling_devices != 0 {
@@ -517,11 +519,49 @@ func TestV3KnobsBySchema(t *testing.T) {
 	h.s.cfg.pcHWBufferMB, h.s.cfg.metadataRefreshMs, h.s.cfg.blockingThresholdUs = 64, 5000, 50
 	h.s.cfg.features = featureBlockingCalls
 	h.step(250 * time.Millisecond)
+	h.step(joinWindow)
 	if c := cur.cfg; c.Pc_hw_buffer_mb != 64 || c.Metadata_refresh_ms != 5000 || c.Blocking_threshold_us != 50 {
 		t.Errorf("schema 3: %+v", c)
 	}
 	if c := v2.cfg; c.Pc_hw_buffer_mb != 0 || c.Metadata_refresh_ms != 0 || c.Blocking_threshold_us != 0 ||
 		c.Features != featureBlockingCalls || c.Rate_limit != 500 || !v2.on("B") {
 		t.Errorf("schema 2: %+v", c)
+	}
+}
+
+// A process is told to refresh its metadata every joinRefresh for its first
+// joinWindow under this agent, so that probes this agent attached next to
+// another profiler's get cubins within a second; then the configured period,
+// or the process's own (0). A shorter configured period stays.
+func TestJoinRefresh(t *testing.T) {
+	join := uint32(joinRefresh.Milliseconds())
+	for _, tc := range []struct {
+		name             string
+		configured, want uint32
+	}{{"default", 0, join}, {"longer", 60000, join}, {"shorter", 500, 500}} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := proc(10, "A")
+			h := newHarness(t, ScopeGPU, first)
+			h.s.cfg.metadataRefreshMs = tc.configured
+			h.step(250 * time.Millisecond)
+			if got := first.cfg.Metadata_refresh_ms; got != tc.want {
+				t.Errorf("first tick: metadata_refresh_ms %d, want %d", got, tc.want)
+			}
+			h.step(joinWindow / 2)
+			// A process that appears later gets its own window.
+			late := proc(20, "B")
+			h.procs = append(h.procs, late)
+			h.step(joinWindow/2 + time.Millisecond)
+			if got := first.cfg.Metadata_refresh_ms; got != tc.configured {
+				t.Errorf("after the window: metadata_refresh_ms %d, want %d", got, tc.configured)
+			}
+			if got := late.cfg.Metadata_refresh_ms; got != tc.want {
+				t.Errorf("late process: metadata_refresh_ms %d, want %d", got, tc.want)
+			}
+			h.step(joinWindow)
+			if got := late.cfg.Metadata_refresh_ms; got != tc.configured {
+				t.Errorf("late process after its window: metadata_refresh_ms %d, want %d", got, tc.configured)
+			}
+		})
 	}
 }

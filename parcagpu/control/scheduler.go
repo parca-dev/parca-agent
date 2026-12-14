@@ -62,6 +62,18 @@ type procSettings struct {
 	blockingThresholdUs uint32
 }
 
+// joinRefresh is the metadata refresh period a process is told for its first
+// joinWindow under this agent. parcagpu re-emits cubins, the stall reason map
+// and gpu_config when a probe's USDT semaphore count goes up, but the kernel
+// bumps it only for the first consumer: with another profiler already
+// attached, this agent's probes would get them only at the process's next
+// refresh (30 s by default), and drop the PC samples it reads till then. The
+// window starts when control does; the probes attach some seconds later.
+const (
+	joinRefresh = time.Second
+	joinWindow  = 30 * time.Second
+)
+
 // v3Schema is the schema version that added pc_hw_buffer_mb,
 // metadata_refresh_ms and blocking_threshold_us.
 const v3Schema = 3
@@ -146,6 +158,7 @@ type schedProc struct {
 	id         Identity
 	written    []byte // last payload written, nil before the first
 	writtenGen uint64
+	seen       time.Time // first tick with the process
 
 	// Set by tick from id.
 	workload int // rule index; -1 = none
@@ -300,7 +313,7 @@ func (s *scheduler) tick(now time.Time) {
 	for key, t := range s.turns {
 		s.advance(key, t, cands[key], now)
 	}
-	s.write()
+	s.write(now)
 	for key, t := range s.turns {
 		s.holderGauge.WithLabelValues(key).Set(float64(t.pid))
 		if t.pid == 0 && len(cands[key]) == 0 {
@@ -385,8 +398,9 @@ func (s *scheduler) match() {
 }
 
 // write sends each process the configuration its turns call for, where it
-// changed.
-func (s *scheduler) write() {
+// changed, with a metadata refresh of at most joinRefresh for its first
+// joinWindow.
+func (s *scheduler) write(now time.Time) {
 	masks := map[int]uint32{}
 	for key, t := range s.turns {
 		if p := s.procs[t.pid]; p != nil && !t.releasing {
@@ -394,6 +408,9 @@ func (s *scheduler) write() {
 		}
 	}
 	for pid, p := range s.procs {
+		if p.seen.IsZero() {
+			p.seen = now
+		}
 		cfg := ctlConfig{
 			Pc_sampling_devices:   masks[pid],
 			Pc_sampling_factor:    p.settings.factor,
@@ -408,6 +425,10 @@ func (s *scheduler) write() {
 		if p.schema >= v3Schema {
 			cfg.Pc_hw_buffer_mb = p.settings.pcHWBufferMB
 			cfg.Metadata_refresh_ms = p.settings.metadataRefreshMs
+			if r := uint32(joinRefresh.Milliseconds()); now.Sub(p.seen) < joinWindow &&
+				(cfg.Metadata_refresh_ms == 0 || cfg.Metadata_refresh_ms > r) {
+				cfg.Metadata_refresh_ms = r
+			}
 			cfg.Blocking_threshold_us = p.settings.blockingThresholdUs
 		}
 		var b bytes.Buffer
