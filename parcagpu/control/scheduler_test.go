@@ -257,7 +257,9 @@ func TestSingleCandidate(t *testing.T) {
 	for i := 0; i < 60; i++ {
 		h.step(time.Second)
 	}
-	if !a.on("A") || a.writes != 1 {
+	// The second write ends the join window's short metadata refresh (the
+	// incapable process's schema has no such knob).
+	if !a.on("A") || a.writes != 2 {
 		t.Errorf("on %v after %d writes", a.on("A"), a.writes)
 	}
 	if f := h.procs[1]; f.writes != 1 || f.cfg.Pc_sampling_devices != 0 {
@@ -517,6 +519,7 @@ func TestV3KnobsBySchema(t *testing.T) {
 	h.s.cfg.pcHWBufferMB, h.s.cfg.metadataRefreshMs, h.s.cfg.blockingThresholdUs = 64, 5000, 50
 	h.s.cfg.features = featureBlockingCalls
 	h.step(250 * time.Millisecond)
+	h.step(joinWindow)
 	if c := cur.cfg; c.Pc_hw_buffer_mb != 64 || c.Metadata_refresh_ms != 5000 || c.Blocking_threshold_us != 50 {
 		t.Errorf("schema 3: %+v", c)
 	}
@@ -525,3 +528,4 @@ func TestV3KnobsBySchema(t *testing.T) {
 		t.Errorf("schema 2: %+v", c)
 	}
 }
+
