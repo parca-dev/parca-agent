@@ -450,6 +450,19 @@ Using relabeling the following labels can be attached to profiles:
 * `__meta_containerd_container_labelpresent_*`: Whether the label `*` of the container the process is running in is present.
 * `__meta_containerd_pod_name`: The name of the pod the process is running in.
 * `__meta_lxc_container_id`: The ID of the container the process is running in.
+* `__meta_profile_type`: The profile type of the sample, named by its sample type: `samples` (on-CPU), `off_cpu`, `events` (probes), `gpu_kernel_time`, `gpu_pcsample` or `cuda_blocking_time`. It is empty for memory profiles. Rules that read it are evaluated per profile type instead of once per process, so they can drop one kind of sample and keep the rest.
+
+For example, this rule stops CPU and off-CPU sampling of pods labeled `cpu-profiling: "false"` while keeping their GPU kernel samples:
+
+```yaml
+relabel_configs:
+  - source_labels: [__meta_kubernetes_pod_label_cpu_profiling, __meta_profile_type]
+    separator: ;
+    regex: false;(samples|off_cpu)
+    action: drop
+```
+
+Without such a rule, relabeling decides once per process and a dropped process reports nothing.
 
 ### Example configurations
 

@@ -34,6 +34,12 @@ import (
 	"github.com/parca-dev/parca-agent/reporter/metadata"
 )
 
+// ProfileTypeLabel names the meta label that carries the profile type a
+// sample belongs to, such as "samples" for on-CPU stacks or "gpu_kernel_time"
+// for CUDA kernels. Relabel rules that read it decide per profile type instead
+// of once per process, so they can drop one kind of sample and keep the rest.
+const ProfileTypeLabel = "__meta_profile_type"
+
 // Result is a process's label set after relabelling. Keep is false when a
 // relabel rule dropped the process, in which case nothing about it should be
 // reported.
@@ -61,6 +67,52 @@ type Resolver struct {
 	providers      []metadata.MetadataProvider
 	relabelConfigs []*relabel.Config
 	nodeName       string
+
+	// perType is set when a relabel rule reads ProfileTypeLabel. The
+	// providers' output is then cached per PID in discovered, and the
+	// relabelled result per PID and profile type in typed, so the providers
+	// still run once per process.
+	perType    bool
+	discovered *lru.SyncedLRU[libpf.PID, discovered]
+	typed      *lru.SyncedLRU[typedKey, Result]
+}
+
+// discovered is a process's label set before relabelling.
+type discovered struct {
+	labels    labels.Labels
+	cacheable bool
+}
+
+type typedKey struct {
+	pid libpf.PID
+	typ string
+}
+
+// hash is FNV-1a over the PID and the profile type name.
+func (k typedKey) hash() uint32 {
+	h := uint32(2166136261)
+	for v := uint32(k.pid); ; v >>= 8 {
+		h = (h ^ (v & 0xff)) * 16777619
+		if v < 0x100 {
+			break
+		}
+	}
+	for i := 0; i < len(k.typ); i++ {
+		h = (h ^ uint32(k.typ[i])) * 16777619
+	}
+	return h
+}
+
+// readsProfileType reports whether any rule reads ProfileTypeLabel.
+func readsProfileType(cfgs []*relabel.Config) bool {
+	for _, c := range cfgs {
+		for _, l := range c.SourceLabels {
+			if string(l) == ProfileTypeLabel {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // New builds a Resolver.
@@ -70,13 +122,25 @@ func New(cfg Config) (*Resolver, error) {
 		return nil, err
 	}
 	cache.SetLifetime(cfg.LabelTTL)
-	return &Resolver{
+	r := &Resolver{
 		cfg:            cfg,
 		cache:          cache,
 		providers:      cfg.Providers,
 		relabelConfigs: cfg.RelabelConfigs,
 		nodeName:       cfg.NodeName,
-	}, nil
+		perType:        readsProfileType(cfg.RelabelConfigs),
+	}
+	if r.perType {
+		if r.discovered, err = lru.NewSynced[libpf.PID, discovered](cfg.CacheSize, libpf.PID.Hash32); err != nil {
+			return nil, err
+		}
+		r.discovered.SetLifetime(cfg.LabelTTL)
+		if r.typed, err = lru.NewSynced[typedKey, Result](cfg.CacheSize, typedKey.hash); err != nil {
+			return nil, err
+		}
+		r.typed.SetLifetime(cfg.LabelTTL)
+	}
+	return r, nil
 }
 
 // DefaultProviders returns parca-agent's metadata provider chain. executables
@@ -124,37 +188,75 @@ func (r *Resolver) RelabelConfigs() []*relabel.Config { return r.relabelConfigs 
 // providers run, so relabel rules can see them; since the result is cached per
 // PID, seed must depend only on the process, not on the call.
 func (r *Resolver) Resolve(ctx context.Context, pid libpf.PID, seed func(*labels.Builder)) Result {
-	if res, ok := r.cache.Get(pid); ok {
+	return r.ResolveType(ctx, pid, "", seed)
+}
+
+// ResolveType is Resolve for samples of one profile type, named by its sample
+// type (see ProfileTypeLabel). Rules that read ProfileTypeLabel see typ, and
+// the result is cached per PID and type; without such rules typ is ignored and
+// every type shares the per-PID result.
+func (r *Resolver) ResolveType(ctx context.Context, pid libpf.PID, typ string, seed func(*labels.Builder)) Result {
+	if !r.perType {
+		if res, ok := r.cache.Get(pid); ok {
+			return res
+		}
+		lb, cacheable := r.discover(ctx, pid, seed)
+		res := r.relabel(lb)
+		if cacheable {
+			r.cache.Add(pid, res)
+		}
 		return res
 	}
 
+	key := typedKey{pid: pid, typ: typ}
+	if res, ok := r.typed.Get(key); ok {
+		return res
+	}
+	d, ok := r.discovered.Get(pid)
+	if !ok {
+		lb, cacheable := r.discover(ctx, pid, seed)
+		d = discovered{labels: lb.Labels(), cacheable: cacheable}
+		if cacheable {
+			r.discovered.Add(pid, d)
+		}
+	}
+	lb := labels.NewBuilder(d.labels)
+	if typ != "" {
+		lb.Set(ProfileTypeLabel, typ)
+	}
+	res := r.relabel(lb)
+	if d.cacheable {
+		r.typed.Add(key, res)
+	}
+	return res
+}
+
+// discover runs the seed and the providers. cacheable is false when a provider
+// could not produce complete metadata yet.
+func (r *Resolver) discover(ctx context.Context, pid libpf.PID, seed func(*labels.Builder)) (*labels.Builder, bool) {
 	lb := &labels.Builder{}
 	lb.Set("node", r.nodeName)
 	if seed != nil {
 		seed(lb)
 	}
-
 	cacheable := true
 	for _, p := range r.providers {
 		cacheable = p.AddMetadata(ctx, pid, lb) && cacheable
 	}
+	return lb, cacheable
+}
 
+// relabel applies the rules and deletes the meta labels afterwards. Other
+// internal labels propagate to the target which decides whether they will be
+// part of their label set.
+func (r *Resolver) relabel(lb *labels.Builder) Result {
 	keep := relabel.ProcessBuilder(lb, r.relabelConfigs...)
-
-	// Meta labels are deleted after relabelling. Other internal labels
-	// propagate to the target which decides whether they will be part of
-	// their label set.
 	lb.Range(func(lbl labels.Label) {
 		if strings.HasPrefix(lbl.Name, model.MetaLabelPrefix) {
 			lb.Del(lbl.Name)
 		}
 	})
-
-	res := Result{Labels: lb.Labels(), Keep: keep}
-	if cacheable {
-		r.cache.Add(pid, res)
-	}
-	return res
+	return Result{Labels: lb.Labels(), Keep: keep}
 }
 
 // Workload names pid's Kubernetes workload from what pod discovery has

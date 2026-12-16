@@ -8,7 +8,9 @@ import (
 	"github.com/prometheus/common/model"
 	"github.com/prometheus/prometheus/model/relabel"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/ebpf-profiler/interpreter/gpu"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 
 	"github.com/parca-dev/parca-agent/reporter/metadata"
 	"github.com/parca-dev/parca-agent/reporter/processlabels"
@@ -184,4 +186,32 @@ func TestLabelsForTID_DroppedProcessHasNoLabels(t *testing.T) {
 		libpf.NewCommFromString("myprocess"), 2, testProfileTypeSampling, nil)
 	require.False(t, res.keep, "relabeling must drop this process")
 	require.Empty(t, res.sample, "a dropped process must not accrue sample labels")
+}
+
+// TestLabelsForTID_ProfileTypeRelabel checks that a rule reading the profile
+// type drops one kind of sample from a process and keeps the others.
+func TestLabelsForTID_ProfileTypeRelabel(t *testing.T) {
+	l := newTestLabeler(t)
+	l.resolver = newTestResolver(t, "test-node", []*relabel.Config{{
+		Action:       relabel.Drop,
+		SourceLabels: model.LabelNames{"node", processlabels.ProfileTypeLabel},
+		Separator:    ";",
+		Regex:        relabel.MustNewRegexp("test-node;(samples|off_cpu)"),
+	}})
+	comm := libpf.NewCommFromString("trainer")
+
+	for _, tc := range []struct {
+		name string
+		typ  *samples.TypeMetadata
+		keep bool
+	}{
+		{"cpu", testProfileTypeSampling, false},
+		{"off-cpu", testProfileTypeOffCPU, false},
+		{"cuda", gpu.ProfileTypeCuda, true},
+		{"probe", testProfileTypeProbe, true},
+		{"memory", nil, true},
+	} {
+		res := l.labelsForTID(libpf.PID(1234), libpf.PID(1000), comm, 0, tc.typ, nil)
+		require.Equal(t, tc.keep, res.keep, tc.name)
+	}
 }
