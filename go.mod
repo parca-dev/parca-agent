@@ -210,4 +210,4 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace go.opentelemetry.io/ebpf-profiler => github.com/simonepri/opentelemetry-ebpf-profiler v0.0.202634-0.20261214132816-ee73c18fe0a4
+replace go.opentelemetry.io/ebpf-profiler => github.com/parca-dev/opentelemetry-ebpf-profiler v0.0.202641-0.20261216180555-9487926ff9af
