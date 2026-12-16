@@ -829,6 +829,11 @@ func (r *arrowReporter) ReportMetrics(ts uint32, ids []uint32, values []int64) {
 	r.metrics.ReportMetrics(ts, ids, values)
 }
 
+// SetSnapshotSource implements reporter.Reporter; see ignoreSnapshotSource.
+func (r *arrowReporter) SetSnapshotSource(source samples.SnapshotSource) {
+	ignoreSnapshotSource(source)
+}
+
 // Stop triggers a graceful shutdown of arrowReporter.
 func (r *arrowReporter) Stop() {
 	close(r.stopSignal)
