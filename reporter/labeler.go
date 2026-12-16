@@ -111,7 +111,7 @@ func (l *processLabeler) SetOOMState(s *oomprof.State) {
 }
 
 func (l *processLabeler) labelsForTID(tid, pid libpf.PID, comm libpf.Comm, cpu uint32, profileType *samples.TypeMetadata, envVars map[libpf.String]libpf.String) labelRetrievalResult {
-	resolved := l.resolver.Resolve(context.TODO(), pid, func(lb *labels.Builder) {
+	resolved := l.resolver.ResolveType(context.TODO(), pid, profileTypeName(profileType), func(lb *labels.Builder) {
 		if len(l.resolver.RelabelConfigs()) > 0 {
 			for k, v := range envVars {
 				lb.Set("__meta_env_var_"+k.String(), v.String())
