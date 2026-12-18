@@ -402,6 +402,12 @@ func (s *scheduler) write() {
 		}
 	}
 	for pid, p := range s.procs {
+		// Another agent owns the region; writes would fail, so skip and drop
+		// any cached payload in case ownership returns after it changed it.
+		if !p.t.Owned() {
+			p.written = nil
+			continue
+		}
 		cfg := ctlConfig{
 			Pc_sampling_devices:   masks[pid],
 			Pc_sampling_factor:    p.settings.factor,

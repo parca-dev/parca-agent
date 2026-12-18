@@ -47,11 +47,11 @@ type fakeProc struct {
 func (f *fakeProc) Owned() bool { return !f.foreign }
 
 func (f *fakeProc) Write(b []byte) (uint64, error) {
+	f.writes++
 	if f.foreign {
 		return 0, errors.New("procctl: not the region owner")
 	}
 	f.gen += 2
-	f.writes++
 	if !f.stuck {
 		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &f.cfg)
 		f.applied = f.gen
@@ -556,4 +556,53 @@ func TestForeignRegionTakesNoTurn(t *testing.T) {
 	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
 		t.Errorf("hand-over timeouts %v, want 0", got)
 	}
+	if foreign.writes != 0 {
+		t.Errorf("foreign process Write calls %d, want 0", foreign.writes)
+	}
+}
+
+// A foreign process actively sampling under another agent's control blocks
+// owned candidates that share its scope key until it stops, without blocking
+// other keys (other GPUs under ScopeGPU; under ScopeNode every process shares
+// the node key).
+func TestForeignSamplerBlocksScopeKey(t *testing.T) {
+	t.Run(ScopeGPU, func(t *testing.T) {
+		foreign := proc(10, "A", "B")
+		foreign.foreign = true
+		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
+		onA, onB := proc(20, "A"), proc(30, "B")
+		h := newHarness(t, ScopeGPU, foreign, onA, onB)
+		for i := 0; i < 8; i++ {
+			h.step(250 * time.Millisecond)
+			if onA.on("A") {
+				t.Fatal("owned process on A granted while foreign process samples A")
+			}
+		}
+		if !onB.on("B") {
+			t.Error("owned process on B blocked by foreign sampler on A")
+		}
+		foreign.cfg.Pc_sampling_devices = 0
+		h.step(250 * time.Millisecond)
+		if !onA.on("A") {
+			t.Error("owned process on A not granted after foreign sampler stopped")
+		}
+	})
+	t.Run(ScopeNode, func(t *testing.T) {
+		foreign := proc(10, "A")
+		foreign.foreign = true
+		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
+		onB := proc(20, "B")
+		h := newHarness(t, ScopeNode, foreign, onB)
+		for i := 0; i < 8; i++ {
+			h.step(250 * time.Millisecond)
+			if onB.on("B") {
+				t.Fatal("owned process on B granted under ScopeNode while foreign process samples A")
+			}
+		}
+		foreign.cfg.Pc_sampling_devices = 0
+		h.step(250 * time.Millisecond)
+		if !onB.on("B") {
+			t.Error("owned process on B not granted after foreign sampler stopped")
+		}
+	})
 }
