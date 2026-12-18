@@ -16,6 +16,7 @@ package control
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"slices"
@@ -40,11 +41,17 @@ type fakeProc struct {
 	gen, applied uint64
 	cfg          ctlConfig
 	writes       int
+	foreign      bool // another agent owns the region: writes fail
 }
 
+func (f *fakeProc) Owned() bool { return !f.foreign }
+
 func (f *fakeProc) Write(b []byte) (uint64, error) {
-	f.gen += 2
 	f.writes++
+	if f.foreign {
+		return 0, errors.New("procctl: not the region owner")
+	}
+	f.gen += 2
 	if !f.stuck {
 		_ = binary.Read(bytes.NewReader(b), binary.LittleEndian, &f.cfg)
 		f.applied = f.gen
@@ -524,4 +531,78 @@ func TestV3KnobsBySchema(t *testing.T) {
 		c.Features != featureBlockingCalls || c.Rate_limit != 500 || !v2.on("B") {
 		t.Errorf("schema 2: %+v", c)
 	}
+}
+
+// A process whose region another agent owns never takes a turn: it couldn't
+// be told to start or stop, so it would hold the GPU while the processes this
+// agent controls wait (every hand-over timing out).
+func TestForeignRegionTakesNoTurn(t *testing.T) {
+	foreign := proc(10, "A")
+	foreign.foreign = true
+	h := newHarness(t, ScopeGPU, foreign, proc(20, "A"), proc(30, "A"))
+	seen := map[int]bool{}
+	for i := 0; i < 40*4; i++ {
+		h.step(250 * time.Millisecond)
+		if p := h.sampler("A"); p != 0 {
+			seen[p] = true
+		}
+		if got := h.s.turns["GPU-41000000-0000-0000-0000-000000000000"]; got != nil && got.pid == 10 {
+			t.Fatalf("at %v: the foreign process holds the turn", h.now)
+		}
+	}
+	if !seen[20] || !seen[30] {
+		t.Errorf("owned processes sampled: %v, want 20 and 30", seen)
+	}
+	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
+		t.Errorf("hand-over timeouts %v, want 0", got)
+	}
+	if foreign.writes != 0 {
+		t.Errorf("foreign process Write calls %d, want 0", foreign.writes)
+	}
+}
+
+// A foreign process actively sampling under another agent's control blocks
+// owned candidates that share its scope key until it stops, without blocking
+// other keys (other GPUs under ScopeGPU; under ScopeNode every process shares
+// the node key).
+func TestForeignSamplerBlocksScopeKey(t *testing.T) {
+	t.Run(ScopeGPU, func(t *testing.T) {
+		foreign := proc(10, "A", "B")
+		foreign.foreign = true
+		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
+		onA, onB := proc(20, "A"), proc(30, "B")
+		h := newHarness(t, ScopeGPU, foreign, onA, onB)
+		for i := 0; i < 8; i++ {
+			h.step(250 * time.Millisecond)
+			if onA.on("A") {
+				t.Fatal("owned process on A granted while foreign process samples A")
+			}
+		}
+		if !onB.on("B") {
+			t.Error("owned process on B blocked by foreign sampler on A")
+		}
+		foreign.cfg.Pc_sampling_devices = 0
+		h.step(250 * time.Millisecond)
+		if !onA.on("A") {
+			t.Error("owned process on A not granted after foreign sampler stopped")
+		}
+	})
+	t.Run(ScopeNode, func(t *testing.T) {
+		foreign := proc(10, "A")
+		foreign.foreign = true
+		foreign.cfg.Pc_sampling_devices = 1 // sampling GPU A under another agent
+		onB := proc(20, "B")
+		h := newHarness(t, ScopeNode, foreign, onB)
+		for i := 0; i < 8; i++ {
+			h.step(250 * time.Millisecond)
+			if onB.on("B") {
+				t.Fatal("owned process on B granted under ScopeNode while foreign process samples A")
+			}
+		}
+		foreign.cfg.Pc_sampling_devices = 0
+		h.step(250 * time.Millisecond)
+		if !onB.on("B") {
+			t.Error("owned process on B not granted after foreign sampler stopped")
+		}
+	})
 }
