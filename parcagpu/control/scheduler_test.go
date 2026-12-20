@@ -561,6 +561,36 @@ func TestForeignRegionTakesNoTurn(t *testing.T) {
 	}
 }
 
+// A holder whose region another agent takes over mid-turn is dropped like an
+// exited one: this agent can't write its release or wait for it to confirm,
+// so the turn passes on without the hand-over timing out again and again.
+func TestHolderLosingOwnershipPassesTurn(t *testing.T) {
+	a, b := proc(10, "A"), proc(20, "A")
+	h := newHarness(t, ScopeGPU, a, b)
+	for i := 0; i < 8 && h.sampler("A") == 0; i++ {
+		h.step(250 * time.Millisecond)
+	}
+	holder := h.sampler("A")
+	if holder == 0 {
+		t.Fatal("no process took a turn")
+	}
+	lost, other := a, b
+	if holder == 20 {
+		lost, other = b, a
+	}
+	lost.foreign = true
+	lost.cfg.Pc_sampling_devices = 0 // its new agent stops it
+	for i := 0; i < 8; i++ {
+		h.step(250 * time.Millisecond)
+	}
+	if !other.on("A") {
+		t.Errorf("owned process %d did not get the turn after %d lost its region", other.pid, lost.pid)
+	}
+	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
+		t.Errorf("hand-over timeouts %v, want 0", got)
+	}
+}
+
 // A foreign process actively sampling under another agent's control blocks
 // owned candidates that share its scope key until it stops, without blocking
 // other keys (other GPUs under ScopeGPU; under ScopeNode every process shares

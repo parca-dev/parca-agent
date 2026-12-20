@@ -320,8 +320,10 @@ func (s *scheduler) tick(now time.Time) {
 
 func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time) {
 	if t.pid != 0 && !slices.Contains(cands, t.pid) {
-		if s.procs[t.pid] == nil {
-			// Exited: nothing left to release.
+		if p := s.procs[t.pid]; p == nil || !p.t.Owned() {
+			// Exited, or another agent took its region: this agent can neither
+			// write to it nor wait for it to confirm a release, so drop it. The
+			// check below still waits if it keeps sampling.
 			t.last, t.pid, t.releasing = t.pid, 0, false
 		} else if !t.releasing {
 			// Idle: take the GPU back, as at the end of a turn.
@@ -343,8 +345,9 @@ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time
 	}
 	if t.pid == 0 && len(cands) > 0 {
 		// Whoever still samples here (a previous agent's holder, say) keeps
-		// it if it is a candidate; else wait until it has stopped (it is told
-		// to). Otherwise the next in turn.
+		// it if it is a candidate; else wait until it has stopped (an owned
+		// process is told to; a foreign one stops on its own agent's turn).
+		// Otherwise the next in turn.
 		pid := next(cands, t.last)
 		for c, p := range s.procs {
 			if !sampling(p, s.slots(p, key)) {
