@@ -133,6 +133,10 @@ func (c *schedConfig) label(i int) string {
 // target receives configuration; a *procctl.Client.
 type target interface {
 	Write(payload []byte) (uint64, error)
+	// Owned reports whether this agent owns the process's region, so that
+	// its writes take effect. Another agent (a second instance on the node,
+	// say) may own it.
+	Owned() bool
 }
 
 // schedProc is one process as the scheduler sees it.
@@ -258,7 +262,11 @@ func sampling(p *schedProc, mask uint32) bool {
 func (s *scheduler) candidates(now time.Time) map[string][]int {
 	out := map[string][]int{}
 	for pid, p := range s.procs {
-		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow {
+		// A process whose region another agent owns can't be told to start
+		// or stop: given a turn, it would hold it forever (every hand-over
+		// times out) while the processes this agent does control wait.
+		if p.settings.noPCSampling || p.state.Pc_capable == 0 || now.Sub(p.lastActive) > activityWindow ||
+			!p.t.Owned() {
 			continue
 		}
 		for i := range p.state.Devices[:p.state.Num_devices] {
@@ -312,8 +320,10 @@ func (s *scheduler) tick(now time.Time) {
 
 func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time) {
 	if t.pid != 0 && !slices.Contains(cands, t.pid) {
-		if s.procs[t.pid] == nil {
-			// Exited: nothing left to release.
+		if p := s.procs[t.pid]; p == nil || !p.t.Owned() {
+			// Exited, or another agent took its region: this agent can neither
+			// write to it nor wait for it to confirm a release, so drop it. The
+			// check below still waits if it keeps sampling.
 			t.last, t.pid, t.releasing = t.pid, 0, false
 		} else if !t.releasing {
 			// Idle: take the GPU back, as at the end of a turn.
@@ -335,8 +345,9 @@ func (s *scheduler) advance(key string, t *turnState, cands []int, now time.Time
 	}
 	if t.pid == 0 && len(cands) > 0 {
 		// Whoever still samples here (a previous agent's holder, say) keeps
-		// it if it is a candidate; else wait until it has stopped (it is told
-		// to). Otherwise the next in turn.
+		// it if it is a candidate; else wait until it has stopped (an owned
+		// process is told to; a foreign one stops on its own agent's turn).
+		// Otherwise the next in turn.
 		pid := next(cands, t.last)
 		for c, p := range s.procs {
 			if !sampling(p, s.slots(p, key)) {
@@ -394,6 +405,12 @@ func (s *scheduler) write() {
 		}
 	}
 	for pid, p := range s.procs {
+		// Another agent owns the region; writes would fail, so skip and drop
+		// any cached payload in case ownership returns after it changed it.
+		if !p.t.Owned() {
+			p.written = nil
+			continue
+		}
 		cfg := ctlConfig{
 			Pc_sampling_devices:   masks[pid],
 			Pc_sampling_factor:    p.settings.factor,
