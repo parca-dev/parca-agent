@@ -402,6 +402,14 @@ func (r *otlpProfilesReporter) flush(ctx context.Context) error {
 	return nil
 }
 
+// Flush implements reporter.Reporter by exporting the buffered batch now.
+func (r *otlpProfilesReporter) Flush(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.flush(ctx)
+}
+
 // SetSnapshotSource implements reporter.Reporter; see ignoreSnapshotSource.
 func (r *otlpProfilesReporter) SetSnapshotSource(source samples.SnapshotSource) {
 	ignoreSnapshotSource(source)

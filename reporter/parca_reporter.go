@@ -1152,17 +1152,8 @@ func (r *arrowReporter) Start(mainCtx context.Context) error {
 			case <-r.stopSignal:
 				return
 			case <-tick.C:
-				if r.offlineModeConfig != nil {
-					if err := r.logDataForOfflineMode(ctx, buf); err != nil {
-						log.Errorf("error producing offline mode file: %v.\nForcing rotation as the file might be corrupt.", err)
-						if err := r.rotateOfflineModeLog(); err != nil {
-							log.Errorf("failed to rotate log: %v", err)
-						}
-					}
-				} else {
-					if err := r.reportDataToBackend(ctx, buf); err != nil {
-						log.Errorf("Request failed: %v", err)
-					}
+				if err := r.report(ctx, buf); err != nil {
+					log.Errorf("Request failed: %v", err)
 				}
 				tick.Reset(libpf.AddJitter(r.reportInterval, 0.2))
 			}
@@ -1203,6 +1194,31 @@ func (r *arrowReporter) Start(mainCtx context.Context) error {
 	}()
 
 	return nil
+}
+
+// report sends the buffered samples to the backend, or writes them to the
+// offline mode log when offline mode is enabled.
+func (r *arrowReporter) report(ctx context.Context, buf *bytes.Buffer) error {
+	if r.offlineModeConfig == nil {
+		return r.reportDataToBackend(ctx, buf)
+	}
+	if err := r.logDataForOfflineMode(ctx, buf); err != nil {
+		log.Errorf("error producing offline mode file: %v.\nForcing rotation as the file might be corrupt.", err)
+		if err := r.rotateOfflineModeLog(); err != nil {
+			log.Errorf("failed to rotate log: %v", err)
+		}
+	}
+	return nil
+}
+
+// Flush implements reporter.Reporter by reporting the buffered samples now.
+// The sample writer swap and the offline log write hold their own locks, so
+// Flush can run alongside the report loop.
+func (r *arrowReporter) Flush(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.report(ctx, bytes.NewBuffer(nil))
 }
 
 func (r *arrowReporter) logDataForOfflineMode(ctx context.Context, buf *bytes.Buffer) error {
