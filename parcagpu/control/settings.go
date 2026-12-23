@@ -287,19 +287,19 @@ func (s Settings) schedConfig() schedConfig {
 // say; workloads, which no flag sets, is the whole list.
 type file struct {
 	PCSampling     *bool     `yaml:"pc_sampling"`
-	Factor         *uint32   `yaml:"factor"`
+	Factor         *uint32   `yaml:"factor,omitempty"`
 	Window         *duration `yaml:"window"`
 	Gap            *duration `yaml:"gap"`
 	Turn           *duration `yaml:"turn"`
 	Scope          *string   `yaml:"scope"`
-	RateLimit      *uint32   `yaml:"rate_limit"`
-	GraphRateLimit *uint32   `yaml:"graph_rate_limit"`
+	RateLimit      *uint32   `yaml:"rate_limit,omitempty"`
+	GraphRateLimit *uint32   `yaml:"graph_rate_limit,omitempty"`
 	KernelStats    *bool     `yaml:"kernel_stats"`
 	BlockingCalls  *bool     `yaml:"blocking_calls"`
 
-	PCHWBufferMB      *uint32   `yaml:"pc_hw_buffer_mb"`
-	MetadataRefresh   *duration `yaml:"metadata_refresh"`
-	BlockingThreshold *duration `yaml:"blocking_threshold"`
+	PCHWBufferMB      *uint32   `yaml:"pc_hw_buffer_mb,omitempty"`
+	MetadataRefresh   *duration `yaml:"metadata_refresh,omitempty"`
+	BlockingThreshold *duration `yaml:"blocking_threshold,omitempty"`
 
 	Workloads []workloadFile `yaml:"workloads,omitempty"`
 }
@@ -351,6 +351,15 @@ func filePtr(d *time.Duration) *duration {
 		return nil
 	}
 	v := duration(*d)
+	return &v
+}
+
+// nonZero returns nil for a setting left to each process.
+func nonZero[T comparable](v T) *T {
+	var zero T
+	if v == zero {
+		return nil
+	}
 	return &v
 }
 
@@ -416,15 +425,17 @@ func ParseSettings(b []byte, base Settings) (Settings, error) {
 	return s, s.Validate()
 }
 
-// String writes s in the settings file format.
+// String writes s in the settings file format, without the settings left to
+// each process.
 func (s Settings) String() string {
 	window, gap, turn := duration(s.Window), duration(s.Gap), duration(s.Turn)
-	refresh, threshold := duration(s.MetadataRefresh), duration(s.BlockingThreshold)
 	f := file{
-		PCSampling: &s.PCSampling, Factor: &s.Factor, Window: &window, Gap: &gap, Turn: &turn,
-		Scope: &s.Scope, RateLimit: &s.RateLimit, GraphRateLimit: &s.GraphRateLimit,
+		PCSampling: &s.PCSampling, Factor: nonZero(s.Factor), Window: &window, Gap: &gap, Turn: &turn,
+		Scope: &s.Scope, RateLimit: nonZero(s.RateLimit), GraphRateLimit: nonZero(s.GraphRateLimit),
 		KernelStats: &s.KernelStats, BlockingCalls: &s.BlockingCalls,
-		PCHWBufferMB: &s.PCHWBufferMB, MetadataRefresh: &refresh, BlockingThreshold: &threshold,
+		PCHWBufferMB:      nonZero(s.PCHWBufferMB),
+		MetadataRefresh:   nonZero(duration(s.MetadataRefresh)),
+		BlockingThreshold: nonZero(duration(s.BlockingThreshold)),
 	}
 	for _, w := range s.Workloads {
 		f.Workloads = append(f.Workloads, workloadFile{
@@ -551,7 +562,8 @@ func newSettingsGauges(reg prometheus.Registerer) settingsGauges {
 	g := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "parca_agent_gpu_control_setting",
 		Help: "GPU control settings in effect, globally (workload \"\") and for each configured workload " +
-			"(durations in seconds; pc_sampling, kernel_stats and blocking_calls 0 or 1). turn is only global.",
+			"(durations in seconds; pc_sampling, kernel_stats and blocking_calls 0 or 1). turn is only global. " +
+			"Settings left to the process have no series.",
 	}, []string{"setting", "workload"})
 	if reg != nil {
 		reg.MustRegister(g)
@@ -575,15 +587,20 @@ func (g settingsGauges) setFor(workload string, s Settings) {
 		}
 		return 0
 	}
+	setNonZero := func(setting string, v float64) { // 0: left to the process
+		if v != 0 {
+			g.WithLabelValues(setting, workload).Set(v)
+		}
+	}
 	g.WithLabelValues("pc_sampling", workload).Set(b(s.PCSampling))
-	g.WithLabelValues("factor", workload).Set(float64(s.Factor))
+	setNonZero("factor", float64(s.Factor))
 	g.WithLabelValues("window", workload).Set(s.Window.Seconds())
 	g.WithLabelValues("gap", workload).Set(s.Gap.Seconds())
-	g.WithLabelValues("rate_limit", workload).Set(float64(s.RateLimit))
-	g.WithLabelValues("graph_rate_limit", workload).Set(float64(s.GraphRateLimit))
+	setNonZero("rate_limit", float64(s.RateLimit))
+	setNonZero("graph_rate_limit", float64(s.GraphRateLimit))
 	g.WithLabelValues("kernel_stats", workload).Set(b(s.KernelStats))
 	g.WithLabelValues("blocking_calls", workload).Set(b(s.BlockingCalls))
-	g.WithLabelValues("pc_hw_buffer_mb", workload).Set(float64(s.PCHWBufferMB))
-	g.WithLabelValues("metadata_refresh", workload).Set(s.MetadataRefresh.Seconds())
-	g.WithLabelValues("blocking_threshold", workload).Set(s.BlockingThreshold.Seconds())
+	setNonZero("pc_hw_buffer_mb", float64(s.PCHWBufferMB))
+	setNonZero("metadata_refresh", s.MetadataRefresh.Seconds())
+	setNonZero("blocking_threshold", s.BlockingThreshold.Seconds())
 }
