@@ -86,6 +86,34 @@ func TestParseSettings(t *testing.T) {
 	}
 }
 
+// Settings left to each process are not shown: 0 would read as a value.
+func TestSettingsString(t *testing.T) {
+	const shown = "pc_sampling: true\nwindow: 30ms\ngap: 0s\nturn: 10s\nscope: gpu\n" +
+		"kernel_stats: false\nblocking_calls: false\n"
+	s := base
+	s.Gap = 0 // a value, not unset
+	if got := s.String(); got != shown {
+		t.Errorf("unset:\n%s\nwant:\n%s", got, shown)
+	}
+
+	// A workload's 0 undoes the global setting, so it is shown.
+	in := "factor: 18\nrate_limit: 10\ngraph_rate_limit: 5\npc_hw_buffer_mb: 64\nmetadata_refresh: 5s\n" +
+		"blocking_threshold: 50us\nworkloads:\n    - name: a\n      rate_limit: 0\n      blocking_threshold: 0s\n"
+	s, err := ParseSettings([]byte(in), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := s.String()
+	for _, line := range strings.Split(strings.ReplaceAll(in, "50us", "50µs"), "\n") {
+		if !strings.Contains(got, line+"\n") {
+			t.Errorf("no %q in:\n%s", line, got)
+		}
+	}
+	if again, err := ParseSettings([]byte(got), base); err != nil || !again.Equal(s) {
+		t.Errorf("round trip: %v\n%s\n%+v", err, got, again)
+	}
+}
+
 func testController() *Controller {
 	return &Controller{
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)), base: base, settings: base,
@@ -285,7 +313,23 @@ func TestSettingsGauges(t *testing.T) {
 	// Workloads that go away take their series with them; turn is global only.
 	s.Workloads = nil
 	g.set(s)
-	if n := testutil.CollectAndCount(g); n != 12 {
-		t.Errorf("%d series after dropping the workload, want 12", n)
+	if n := testutil.CollectAndCount(g); n != 7 {
+		t.Errorf("%d series after dropping the workload, want 7", n)
+	}
+	// Settings left to the process have no series: here every one that can
+	// be, first for a workload that undoes the global ones, then globally.
+	s, err := ParseSettings([]byte("factor: 18\nrate_limit: 10\ngraph_rate_limit: 5\npc_hw_buffer_mb: 64\n"+
+		"metadata_refresh: 5s\nblocking_threshold: 50us\nworkloads:\n  - {name: a, factor: 0, rate_limit: 0, "+
+		"graph_rate_limit: 0, pc_hw_buffer_mb: 0, metadata_refresh: 0s, blocking_threshold: 0s}\n"), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.set(s)
+	if n := testutil.CollectAndCount(g); n != 12+5 {
+		t.Errorf("%d series, want 12 global and 5 for the workload", n)
+	}
+	g.set(base)
+	if n := testutil.CollectAndCount(g); n != 6 {
+		t.Errorf("%d series with nothing set, want 6", n)
 	}
 }

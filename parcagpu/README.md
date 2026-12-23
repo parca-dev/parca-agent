@@ -103,9 +103,10 @@ ConfigMap as a directory (not with `subPath`) and edits reach the agent within
 about a minute.
 
 `--gpu-control-http` serves the settings at `/gpu-control` on `--http-address`.
-`GET` shows the settings in effect, in the file format. `PUT` applies a body in
-the file format over the flags, not over the previous request, and answers with
-the result. The next change to the settings file replaces it again.
+`GET` shows the settings in effect, in the file format, without those left to
+the process. `PUT` applies a body in the file format over the flags, not over
+the previous request, and answers with the result. The next change to the
+settings file replaces it again.
 
 ```sh
 curl -s localhost:7071/gpu-control
@@ -147,7 +148,7 @@ workload's settings at the next tick.
 
 | Metric | Meaning |
 |---|---|
-| `parca_agent_gpu_control_setting{setting, workload}` | Settings in effect, globally (`workload=""`) and per configured workload. Durations in seconds, booleans 0 or 1. |
+| `parca_agent_gpu_control_setting{setting, workload}` | Settings in effect, globally (`workload=""`) and per configured workload. Durations in seconds, booleans 0 or 1. A setting left to the process has no series. |
 | `parca_agent_gpu_control_workload_processes{workload}` | Processes using each workload's settings, and the global ones. |
 | `parca_agent_gpu_pc_sampling_holder{gpu_uuid}` | Host pid allowed to PC sample each GPU (or `node`), 0 for none. |
 | `parca_agent_gpu_pc_sampling_rotations_total` | Turns handed from one process to the next. |
