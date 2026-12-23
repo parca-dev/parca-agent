@@ -793,10 +793,9 @@ func mainWithExitCode() flags.ExitCode {
 		go func() { a.Run(mainCtx) }()
 	}
 
-	// Spawn monitors for the various result maps
-	traceCh := make(chan *libpf.EbpfTrace)
-
-	if err := trc.StartMapMonitors(ctx, traceCh); err != nil {
+	// Spawn monitors for the various result maps. The tracer hands each
+	// trace to its process manager, which decodes, symbolizes and reports it.
+	if err := trc.StartMapMonitors(ctx); err != nil {
 		return flags.Failure("Failed to start map monitors: %v", err)
 	}
 
@@ -847,19 +846,11 @@ func mainWithExitCode() flags.ExitCode {
 	}
 
 	go func() {
-		for {
-			select {
-			case trace := <-traceCh:
-				if trace != nil {
-					trc.HandleTrace(trace)
-				}
-			case <-trc.Done():
-				log.Error("Shutting down: unrecoverable tracer error")
-				mainCancel()
-				return
-			case <-mainCtx.Done():
-				return
-			}
+		select {
+		case <-trc.Done():
+			log.Error("Shutting down: unrecoverable tracer error")
+			mainCancel()
+		case <-mainCtx.Done():
 		}
 	}()
 

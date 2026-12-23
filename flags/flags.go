@@ -23,7 +23,6 @@ import (
 
 	"github.com/alecthomas/kong"
 	kongyaml "github.com/alecthomas/kong-yaml"
-	"go.opentelemetry.io/ebpf-profiler/collector/config"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 	_ "google.golang.org/grpc/encoding/proto"
 
@@ -75,7 +74,6 @@ func Parse() (Flags, error) {
 			"hostname":                         hostname,
 			"default_cpu_sampling_frequency":   strconv.Itoa(defaultCPUSamplingFrequency),
 			"default_map_scale_factor":         strconv.Itoa(defaultMapScaleFactor),
-			"max_map_scale_factor":             strconv.Itoa(config.MaxArgMapScaleFactor),
 			"default_cupti_event_scale_factor": strconv.Itoa(defaultCUPTIEventScaleFactor),
 			"max_cupti_event_scale_factor":     strconv.Itoa(maxCUPTIEventScaleFactor),
 			"default_memlock_rlimit":           "0", // No limit by default. (flag is deprecated)
@@ -92,7 +90,6 @@ func Parse() (Flags, error) {
 				"hostname":                         hostname,
 				"default_cpu_sampling_frequency":   strconv.Itoa(defaultCPUSamplingFrequency),
 				"default_map_scale_factor":         strconv.Itoa(defaultMapScaleFactor),
-				"max_map_scale_factor":             strconv.Itoa(config.MaxArgMapScaleFactor),
 				"default_cupti_event_scale_factor": strconv.Itoa(defaultCUPTIEventScaleFactor),
 				"max_cupti_event_scale_factor":     strconv.Itoa(maxCUPTIEventScaleFactor),
 				"default_memlock_rlimit":           "0",
@@ -549,7 +546,7 @@ type FlagsBPF struct {
 	VerboseLogging        bool   `help:"Enable verbose BPF logging from eBPF code to ebpf trace_pipe."`
 	LogTracePipe          bool   `help:"Copy bpf trace_pipe to info logging."`
 	EventsBufferSize      uint32 `default:"8192"                     help:"Size in pages of the events buffer."`
-	MapScaleFactor        int    `default:"${default_map_scale_factor}" help:"Scaling factor for eBPF map sizes. Every increase by 1 doubles the map size. Increase if you see eBPF map size errors. Default is ${default_map_scale_factor} corresponding to 4GB of executable address space, max is ${max_map_scale_factor}."`
+	MapScaleFactor        int    `default:"${default_map_scale_factor}" help:"Scaling factor for eBPF map sizes. Every increase by 1 doubles the map size. Increase if you see eBPF map size errors. Default is ${default_map_scale_factor} corresponding to 4GB of executable address space; startup rejects values above the profiler's limit."`
 	CUPTIEventScaleFactor int    `default:"${default_cupti_event_scale_factor}" help:"Power-of-two scale factor over the 1 MiB cupti_events ringbuf base for GPU profiling. Every increase by 1 doubles the buffer. Increase on GPU nodes running CUDA graph workloads that show cuda.errors.ringbuf_full. Default is ${default_cupti_event_scale_factor} (1 MiB), max is ${max_cupti_event_scale_factor}."`
 	VerifierLogLevel      uint32 `default:"0" help:"Log level of the eBPF verifier output (0,1,2). Default is 0."`
 	VerifierLogSize       int    `default:"0" help:"[deprecated] Unused."`

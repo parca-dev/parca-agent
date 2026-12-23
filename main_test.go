@@ -14,7 +14,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
-	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
 func TestTracerLabelsAndSymbolization(t *testing.T) {
@@ -47,15 +46,21 @@ func TestTracerLabelsAndSymbolization(t *testing.T) {
 	require.Error(t, err)
 }
 
-type labelTestBPF struct{ interpreter.EbpfHandler }
+// labelTestBPF records which interpreters handed per-process data to eBPF.
+type labelTestBPF struct {
+	interpreter.EbpfHandler
+	procData map[libpf.InterpreterType]bool
+}
 
-func (labelTestBPF) UpdateProcData(libpf.InterpreterType, libpf.PID, unsafe.Pointer) error {
+func (b labelTestBPF) UpdateProcData(typ libpf.InterpreterType, _ libpf.PID, _ unsafe.Pointer) error {
+	b.procData[typ] = true
 	return nil
 }
 func (labelTestBPF) DeleteProcData(libpf.InterpreterType, libpf.PID) error { return nil }
 
 // Run the selected Go loader on this real Go executable, without loading eBPF.
-// Enabling labels must install the label program but not consume native frames.
+// Enabling labels must hand the Go offsets to eBPF, which reads the labels
+// while unwinding, but not consume native frames.
 func TestGoLabelLoaderLeavesFramesNative(t *testing.T) {
 	exe, err := os.Executable()
 	require.NoError(t, err)
@@ -73,16 +78,13 @@ func TestGoLabelLoaderLeavesFramesNative(t *testing.T) {
 		require.NoError(t, err)
 		loaders := cfg.Loaders()
 		require.Len(t, loaders, 1)
-		var labelProgram bool
-		for _, resource := range loaders[0].Resources() {
-			labelProgram = labelProgram || resource.ProgID == uint32(support.ProgGoLabels)
-		}
-		require.True(t, labelProgram)
 		data, err := loaders[0].Load(nil, interpreter.NewLoaderInfo(host.FileID(42), ref, nil))
 		require.NoError(t, err)
 		require.NotNil(t, data)
-		instance, err := data.Attach(labelTestBPF{}, pid, 0, remotememory.NewProcessVirtualMemory(pid))
+		bpf := labelTestBPF{procData: map[libpf.InterpreterType]bool{}}
+		instance, err := data.Attach(bpf, pid, 0, remotememory.NewProcessVirtualMemory(pid))
 		require.NoError(t, err)
+		require.True(t, bpf.procData[libpf.Go], "the Go label offsets must reach eBPF")
 		frame := libpf.NewEbpfFrame(libpf.NativeFrame, 0, 2, uint64(pc))
 		frame[1] = 42
 		var frames libpf.Frames
@@ -95,7 +97,7 @@ func TestGoLabelLoaderLeavesFramesNative(t *testing.T) {
 			require.ErrorIs(t, err, interpreter.ErrMismatchInterpreterType)
 			require.Empty(t, frames, "the process manager must keep the original native frame")
 		}
-		require.NoError(t, instance.Detach(labelTestBPF{}, pid))
-		data.Unload(labelTestBPF{})
+		require.NoError(t, instance.Detach(bpf, pid))
+		data.Unload(bpf)
 	}
 }
