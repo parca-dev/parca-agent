@@ -42,9 +42,37 @@ type fakeProc struct {
 	cfg          ctlConfig
 	writes       int
 	foreign      bool // another agent owns the region: writes fail
+	done         chan struct{}
 }
 
-func (f *fakeProc) Owned() bool { return !f.foreign }
+func (f *fakeProc) Owned() bool {
+	if f.exited() {
+		panic("Owned called on an exited process whose region is unmapped")
+	}
+	return !f.foreign
+}
+
+func (f *fakeProc) Done() <-chan struct{} {
+	if f.done == nil {
+		f.done = make(chan struct{})
+	}
+	return f.done
+}
+
+// exit marks the process exited, as the registry does before unmapping it.
+func (f *fakeProc) exit() {
+	f.Done()
+	close(f.done)
+}
+
+func (f *fakeProc) exited() bool {
+	select {
+	case <-f.Done():
+		return true
+	default:
+		return false
+	}
+}
 
 func (f *fakeProc) Write(b []byte) (uint64, error) {
 	f.writes++
@@ -113,6 +141,9 @@ func (h *harness) step(d time.Duration) {
 	h.t.Helper()
 	h.now = h.now.Add(d)
 	for _, f := range h.procs {
+		if f.exited() {
+			continue // its state can no longer be read
+		}
 		var active time.Time
 		if !f.idle {
 			active = h.now
@@ -588,6 +619,35 @@ func TestHolderLosingOwnershipPassesTurn(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(h.s.timeouts); got != 0 {
 		t.Errorf("hand-over timeouts %v, want 0", got)
+	}
+}
+
+// A holder that exits is dropped on the next tick even if its detach event
+// has not arrived, without touching its unmapped region, and the turn passes.
+func TestExitedHolderDroppedBeforeDetach(t *testing.T) {
+	a, b := proc(10, "A"), proc(20, "A")
+	h := newHarness(t, ScopeGPU, a, b)
+	for i := 0; i < 8 && h.sampler("A") == 0; i++ {
+		h.step(250 * time.Millisecond)
+	}
+	holder := h.sampler("A")
+	if holder == 0 {
+		t.Fatal("no process took a turn")
+	}
+	gone, other := a, b
+	if holder == 20 {
+		gone, other = b, a
+	}
+	gone.exit()
+	gone.cfg.Pc_sampling_devices = 0
+	for i := 0; i < 8; i++ {
+		h.step(250 * time.Millisecond)
+	}
+	if !other.on("A") {
+		t.Errorf("process %d did not get the turn after %d exited", other.pid, gone.pid)
+	}
+	if _, ok := h.s.procs[gone.pid]; ok {
+		t.Errorf("exited process %d still tracked", gone.pid)
 	}
 }
 

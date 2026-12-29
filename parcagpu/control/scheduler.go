@@ -137,6 +137,9 @@ type target interface {
 	// its writes take effect. Another agent (a second instance on the node,
 	// say) may own it.
 	Owned() bool
+	// Done is closed when the process exits. The region is unmapped right
+	// after, so the scheduler must stop using the target before calling it.
+	Done() <-chan struct{}
 }
 
 // schedProc is one process as the scheduler sees it.
@@ -231,6 +234,18 @@ func (s *scheduler) update(pid int, t target, schema uint32, st ctlState, applie
 // remove forgets an exited process.
 func (s *scheduler) remove(pid int) { delete(s.procs, pid) }
 
+// dropExited removes processes that exited but whose detach event has not
+// been handled yet (or was dropped), since their regions may be unmapped.
+func (s *scheduler) dropExited() {
+	for pid, p := range s.procs {
+		select {
+		case <-p.t.Done():
+			delete(s.procs, pid)
+		default:
+		}
+	}
+}
+
 // uuidKey formats a device UUID the way nvidia-smi does.
 func uuidKey(u [16]uint8) string {
 	return fmt.Sprintf("GPU-%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
@@ -298,6 +313,7 @@ func next(cands []int, last int) int {
 // tick advances every turn and writes each process's configuration where it
 // changed. Call it periodically, after updating the processes' states.
 func (s *scheduler) tick(now time.Time) {
+	s.dropExited()
 	s.match()
 	cands := s.candidates(now)
 	for key := range cands {
