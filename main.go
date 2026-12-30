@@ -837,7 +837,7 @@ func mainWithExitCode() flags.ExitCode {
 			}
 		}
 		parcagpu.Start(ctx, trc, parcaReporter, parcaReporter, nvtxRep, gpuProcs,
-			startKernelStats(mainCtx, f, grpcConn, parcaReporter, processResource))
+			startKernelStats(mainCtx, f, grpcConn, parcaReporter, processResource), reg)
 	}
 
 	// NVML-based GPU metrics, exported over OTLP to the same remote store as

@@ -13,7 +13,6 @@ package parcagpu
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -21,6 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/cilium/ebpf/ringbuf"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/parca-dev/parca-agent/internal/log"
 
@@ -96,6 +96,7 @@ type GPUProcesses interface {
 func Start(ctx context.Context, tr *tracer.Tracer,
 	rep reporter.TraceReporter, exeRep reporter.ExecutableReporter,
 	nvtxRep reporter.NvtxReporter, procs GPUProcesses, kernelStats KernelStatsSink,
+	reg prometheus.Registerer,
 ) {
 	cuptiEvents := tr.GetEbpfMaps()["cupti_events"]
 	if cuptiEvents == nil {
@@ -107,6 +108,8 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 	if err != nil {
 		log.Fatalf("Failed to open cupti_events ringbuf: %v", err)
 	}
+
+	observations := newCuptiEventObservations(reg, log.Warnf)
 
 	var lostEventsCount, readErrorCount, noDataCount atomic.Uint64
 	var cubinCount, pcSampleCount, stallMapCount, errorCount, unknownCount atomic.Uint64
@@ -191,23 +194,23 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						return
 					}
 					readErrorCount.Add(1)
+					observations.readError()
 					continue
 				}
 				// Ringbuf has no per-record LostSamples -- the producer drops
 				// directly when reserve fails.
-				if len(rec.RawSample) < 4 {
+				eventType, result := observations.observe(rec.RawSample)
+				switch result {
+				case cuptiResultNoData:
 					noDataCount.Add(1)
+					continue
+				case cuptiResultUnknown:
+					unknownCount.Add(1)
 					continue
 				}
 
-				// Peek the event_type discriminator at offset 0.
-				eventType := binary.NativeEndian.Uint32(rec.RawSample[:4])
 				switch eventType {
 				case gpu.EventTypeKernel:
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiKernelEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiKernelEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					// Read the kernel name from process memory now, while the
 					// process is still alive (activity records mostly arrive in
@@ -222,10 +225,6 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					}
 				case gpu.EventTypeCubinLoaded:
 					cubinCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiCubinEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiCubinEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					// Track here, in ringbuf order with cubin_unloaded, not
 					// in the goroutine: a process's load must be recorded
@@ -234,29 +233,17 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					go handleCubinLoaded(*ev, "", exeRep)
 				case gpu.EventTypeCubinLoadedFile:
 					cubinCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiCubinFileEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiCubinFileEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					gpu.TrackCubinLoad(&ev.CuptiCubinEvent)
 					// Copy the string before the ringbuf reader reuses RawSample.
 					go handleCubinLoaded(ev.CuptiCubinEvent, nullTerm(ev.Path[:]), exeRep)
 				case gpu.EventTypePCSample:
 					pcSampleCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiPCSampleEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := *(*gpu.CuptiPCSampleEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					gpu.ResolveKernelName(libpf.PID(ev.Pid), ev.Data.FunctionNamePtr)
 					go gpu.HandlePCSample(&ev, rep)
 				case gpu.EventTypeStallReasonMap:
 					stallMapCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiStallReasonMapEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiStallReasonMapEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					count := ev.Count
 					if count > 64 {
@@ -269,18 +256,12 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					gpu.StoreStallReasonMap(ev.Pid, names)
 				case gpu.EventTypeError:
 					errorCount.Add(1)
-					if len(rec.RawSample) >= int(unsafe.Sizeof(gpu.CuptiErrorEvent{})) {
-						ev := (*gpu.CuptiErrorEvent)(unsafe.Pointer(&rec.RawSample[0]))
-						msg := nullTerm(ev.Message[:])
-						comp := nullTerm(ev.Component[:])
-						log.Warnf("[cuda] BPF error event: pid=%d code=%d component=%q msg=%q",
-							ev.Pid, ev.Code, comp, msg)
-					}
+					ev := (*gpu.CuptiErrorEvent)(unsafe.Pointer(&rec.RawSample[0]))
+					msg := nullTerm(ev.Message[:])
+					comp := nullTerm(ev.Component[:])
+					log.Warnf("[cuda] BPF error event: pid=%d code=%d component=%q msg=%q",
+						ev.Pid, ev.Code, comp, msg)
 				case gpu.EventTypeGpuConfig:
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiGpuConfigEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiGpuConfigEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					gpu.HandleGpuConfigEvent(ev)
 					if procs != nil {
@@ -288,10 +269,6 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					}
 				case gpu.EventTypeNvtx:
 					nvtxCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiNvtxEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					// Handled inline: ranges pair up only if a thread's events
 					// arrive in order. nvtxRep copies what it keeps, and only
 					// queues, so this doesn't stall the reader.
@@ -300,19 +277,11 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 					gpu.HandleNvtxEvent(ev, msg, nvtxRep)
 				case gpu.EventTypeNvtxName:
 					nvtxNameCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiNvtxNameEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					ev := (*gpu.CuptiNvtxNameEvent)(unsafe.Pointer(&rec.RawSample[0]))
 					gpu.HandleNvtxResourceName(ev, nvtxRep)
 				case gpu.EventTypeKernelStats:
 					kernelStatsCount.Add(1)
 					if kernelStats == nil {
-						continue
-					}
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiKernelStatsEvent{})) {
-						noDataCount.Add(1)
 						continue
 					}
 					ev := (*gpu.CuptiKernelStatsEvent)(unsafe.Pointer(&rec.RawSample[0]))
@@ -323,34 +292,20 @@ func Start(ctx context.Context, tr *tracer.Tracer,
 						rec.RawSample[unsafe.Sizeof(gpu.CuptiKernelStatsEvent{}):]).String()
 					kernelStats.AddKernelStats(ev, name)
 				case gpu.EventTypeDeviceInfo:
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiDeviceInfoEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					// Maps the process's CUDA ordinal to the GPU's UUID, which
 					// kernel stats export as hw.id. parcagpu replays it with
 					// the other metadata, so a late attach still gets it.
 					gpu.HandleDeviceInfoEvent((*gpu.CuptiDeviceInfoEvent)(unsafe.Pointer(&rec.RawSample[0])))
 				case gpu.EventTypeCubinUnloaded:
 					cubinUnloadCount.Add(1)
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiCubinUnloadedEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					// The process unloaded its last module with this CRC. The
 					// cubin is dropped once no process holds it and a grace
 					// period for in-flight samples has passed (MaybeClearAll).
 					gpu.HandleCubinUnloadedEvent((*gpu.CuptiCubinUnloadedEvent)(unsafe.Pointer(&rec.RawSample[0])))
 				case gpu.EventTypeLog:
-					if len(rec.RawSample) < int(unsafe.Sizeof(gpu.CuptiLogEvent{})) {
-						noDataCount.Add(1)
-						continue
-					}
 					// parcagpu's own log records, at their level. Records
 					// replayed to a late-attaching agent are deduplicated.
 					gpu.HandleLogEvent((*gpu.CuptiLogEvent)(unsafe.Pointer(&rec.RawSample[0])))
-				default:
-					unknownCount.Add(1)
 				}
 			}
 		}
