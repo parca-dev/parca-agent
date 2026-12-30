@@ -17,6 +17,7 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"testing/synctest"
@@ -27,7 +28,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	lru "github.com/elastic/go-freelru"
+	"github.com/parca-dev/parca-agent/internal/cuptimetrics"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	otelmetrics "go.opentelemetry.io/ebpf-profiler/metrics"
@@ -223,4 +226,22 @@ func TestMetricsBridgeKnowsProfilerMetrics(t *testing.T) {
 	require.Len(t, mfs, 1)
 	require.Equal(t, "bpf_native_errors_unsupported_anonymous_mapping", mfs[0].GetName())
 	require.InDelta(t, 5, mfs[0].GetMetric()[0].GetCounter().GetValue(), 0)
+}
+
+// TestMetricsBridgeCuptiLost verifies the producer loss counter can coexist
+// with the reader counter and the existing CUDA ringbuf metric.
+func TestMetricsBridgeCuptiLost(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	b := newMetricsBridge(reg)
+	reader := cuptimetrics.Events(reg)
+	reader.WithLabelValues("unknown", "unknown").Inc()
+	id := uint32(otelmetrics.IDCUPTIEventsRingbufFull)
+	b.ReportMetrics(0, []uint32{id}, []int64{3})
+	b.ReportMetrics(0, []uint32{id}, []int64{2})
+	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(`# HELP cupti_events_total CUPTI ring buffer events and read errors by event type and result.
+# TYPE cupti_events_total counter
+cupti_events_total{result="lost",type="unknown"} 5
+cupti_events_total{result="unknown",type="unknown"} 1
+`), cuptimetrics.Name))
+	require.Equal(t, float64(5), testutil.ToFloat64(b.metrics["cuda_errors_ringbuf_full"].(prometheus.Counter)))
 }

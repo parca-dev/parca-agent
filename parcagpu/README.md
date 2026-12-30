@@ -3,6 +3,19 @@
 This package consumes parcagpu events, combines them with CPU traces and reports
 GPU profiles. Cubin identity and debug-file uploads use the profiler's GPU package.
 
+## Ring buffer diagnostics
+
+The agent exports `cupti_events_total{type,result}` with counts of structurally
+decoded records (`decoded`), unknown event tags (`unknown`), truncated records
+(`no_data`) and read errors (`read_error`). Unknown tags share the metric
+label `type="unknown"` to avoid unbounded cardinality; the first occurrence of
+each distinct unknown tag (up to 64 per reader) logs its numeric type and record
+length. A read error or truncated discriminator also has no known type.
+
+The `lost` result with `type="unknown"` comes from the producer's existing
+`cuda_errors_ringbuf_full` counter. The reader cannot observe reservation
+failures or identify their types; the original counter remains available.
+
 ## Profile types
 
 | Sample type | Unit | Stack | Value |

@@ -41,6 +41,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/parca-dev/parca-agent/internal/cuptimetrics"
 	"github.com/parca-dev/parca-agent/internal/log"
 
 	"github.com/parca-dev/parca-agent/reporter/metadata"
@@ -173,9 +174,10 @@ func isELF(r io.ReaderAt) bool {
 // agent's Prometheus registry. Backend-independent: the metrics describe the
 // unwinder, not the export path.
 type metricsBridge struct {
-	reg     prometheus.Registerer
-	defs    map[otelmetrics.MetricID]otelmetrics.MetricDefinition
-	metrics map[string]prometheus.Metric
+	reg       prometheus.Registerer
+	defs      map[otelmetrics.MetricID]otelmetrics.MetricDefinition
+	metrics   map[string]prometheus.Metric
+	cuptiLost prometheus.Counter
 }
 
 func newMetricsBridge(reg prometheus.Registerer) *metricsBridge {
@@ -225,6 +227,16 @@ func (b *metricsBridge) ReportMetrics(_ uint32, ids []uint32, values []int64) {
 				b.metrics[f] = m
 			}
 			m.(prometheus.Counter).Add(float64(val))
+			// The ringbuf reader cannot see failed producer reservations.
+			// Also expose the existing eBPF loss delta in the CUPTI
+			// diagnostic metric family, without removing the legacy metric.
+			if otelmetrics.MetricID(id) == otelmetrics.IDCUPTIEventsRingbufFull {
+				if b.cuptiLost == nil {
+					b.cuptiLost = cuptimetrics.Events(b.reg).WithLabelValues("unknown", "lost")
+				}
+				b.cuptiLost.Add(float64(val))
+			}
+
 		default:
 			log.Warnf("Unknown metric type: %s", def.Type)
 		}
